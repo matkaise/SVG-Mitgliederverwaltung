@@ -27,36 +27,47 @@ Start:
 
 ```bash
 cp .env.example .env
-docker compose up -d --build
+chmod 600 .env
+docker compose pull
+docker compose up -d --no-build
 docker compose ps
 ```
 
 Die Weboberfläche läuft standardmäßig auf Port `8180`. Bei Bedarf kann der
 Host-Port über `APP_PORT` in `.env` angepasst werden.
 
-## Kontrollierte Updates über GitHub
+## Automatische Updates
 
-Jeder Push auf `main` baut über GitHub Actions ein Linux/AMD64-Image und
-veröffentlicht zwei Tags in der GitHub Container Registry:
+Pull Requests werden getestet. Jeder Push auf `main` wird getestet, baut dann ein
+Linux/AMD64-Image und veröffentlicht zwei Tags in der GitHub Container Registry:
 
 - `ghcr.io/matkaise/svg-mitgliederverwaltung:latest`
 - `ghcr.io/matkaise/svg-mitgliederverwaltung:main-<Commit>`
 
-Auf dem NAS wird ein Update bewusst manuell ausgelöst:
+Einmalig auf dem NAS einrichten:
 
 ```bash
 cd /home/matthias/docker/svg-mitgliederverwaltung
-./scripts/update-nas.sh
+./deploy/install-updates.sh
 ```
 
-Das Skript lädt zuerst das neue Image, ersetzt anschließend nur den
-Anwendungscontainer und wartet auf dessen Gesundheitsprüfung. Die SQLite-Datei
-unter `./data` und die lokale `.env` werden nicht ersetzt. Schlägt die
-Gesundheitsprüfung fehl, wird das zuvor verwendete Image wieder markiert und der
-Rollback gestartet.
+Das Skript nennt einen `sudo`-Befehl für `/etc/cron.d/mitglieder-update`. Danach prüft
+`deploy/update.sh` alle 15 Minuten auf ein neues Image. Vor einem Wechsel schreibt es eine
+geprüfte Kopie der Datenbank nach `data/backups/` (die letzten 14 bleiben). Wird die neue
+Version nicht gesund, startet die alte wieder und `.update-paused` hält weitere Updates an.
 
-Das NAS prüft nicht im Hintergrund und installiert keine Updates automatisch.
-So bleibt jeder Versionswechsel eine bewusste Entscheidung.
+```bash
+cat .update-status .update.log   # letztes Ergebnis
+touch .update-paused             # Updates anhalten
+rm .update-paused                # fortsetzen
+```
 
-Ein regelmäßiges NAS-Backup muss mindestens `./data` sichern. SPG-ZIP-Dateien
-sollten zusätzlich in einen getrennten Sicherungsordner geschrieben werden.
+`compose.yaml` und die Skripte in `deploy/` aktualisiert der Job nicht. Eine feste Version
+(`main-<Commit>` statt `latest` in `compose.yaml`) schaltet automatische Updates ab.
+
+## Datensicherung
+
+Ein regelmäßiges NAS-Backup muss den gesamten Ordner `./data` sichern, nicht nur
+`verein.sqlite`: aktuelle Daten können noch in `verein.sqlite-wal` liegen. Für eine
+konsistente Dateikopie den Container vorher stoppen oder eine Datei aus
+`data/backups/` verwenden.

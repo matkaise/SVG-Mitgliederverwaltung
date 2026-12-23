@@ -4,19 +4,42 @@ on:
   push:
     branches:
       - main
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
-  group: docker-main
+  group: docker-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-and-push:
+  check:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: NAS-Update mit simuliertem Docker testen
+        run: bash deploy/test-update.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: 0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm build
+
+  # latest entsteht nur aus geprüftem Code auf main, nie aus Pull Requests.
+  build-and-push:
+    needs: check
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Repository auschecken
         uses: actions/checkout@v4

@@ -11,7 +11,8 @@
     "dev": "vite --host 0.0.0.0",
     "build": "tsc --noEmit && vite build",
     "start": "node server/index.mjs",
-    "lint": "oxlint src lib server"
+    "lint": "oxlint src lib server",
+    "test": "node --no-warnings --test server/*.test.mjs"
   },
   "dependencies": {
     "@base-ui/react": "1.7.0",
