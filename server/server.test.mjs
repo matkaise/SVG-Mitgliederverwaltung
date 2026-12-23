@@ -71,7 +71,7 @@ test('MCP: Handshake, Werkzeugliste, Eingabeprüfung', async () => {
 
 test('Anlegen, Teiländerung, Protokoll und Rückgängig', async () => {
   const { member, changeId } = await call('create_member', { firstName: 'Nora', lastName: 'Neu', entryDate: '2026-01-01', contributionType: 'Inaktive/fördernde Mitglieder' });
-  assert.equal(member.memberNumber, '0005'); assert.equal(member.annualFeeCents, 1500); assert.equal(member.country, 'DE');
+  assert.equal(member.memberNumber, '0005'); assert.equal(member.annualFeeCents, 1500); assert.equal(member.country, 'DE'); assert.equal(member.mandateReference, '0005');
   const edit = await call('update_member', { member: '0005', changes: { city: 'Güttingen', customFields: { a: 1 } } });
   assert.equal(edit.member.city, 'Güttingen'); assert.equal(edit.member.lastName, 'Neu'); assert.deepEqual(edit.member.customFields, { a: 1 });
   assert.equal((await call('update_member', { member: '0005', changes: { city: 'Güttingen' } })).changeId, null);
@@ -153,11 +153,14 @@ test('Austritt, Wiedereintritt, Löschen und endgültiges Löschen', async () =>
 });
 
 test('Beitragslauf: Vorschau, kein Doppeleinzug, SEPA-Datei, Zahlungen', async () => {
-  const day = `${new Date().getFullYear() + 1}-02-15`; const year = Number(day.slice(0, 4));
+  let day = `${new Date().getFullYear() + 1}-02-15`;
+  while ([0, 6].includes(new Date(day).getUTCDay())) day = day.replace(/\d+$/, (part) => Number(part) + 1);
+  const year = Number(day.slice(0, 4));
   await call('update_club_settings', { creditorId: 'DE98ZZZ09999999999', iban: 'DE89 3704 0044 0532 0130 00', bic: 'cobadeffxxx' });
   const blocked = await call('create_contribution_run', { collectionDate: day });
   assert.equal(blocked.ready, false); assert.equal(blocked.incompleteMembers.length, 3); assert.equal(blocked.confirmation, undefined);
-  await assert.rejects(call('create_contribution_run', { collectionDate: '2020-01-01' }), /Vergangenheit/);
+  await assert.rejects(call('create_contribution_run', { collectionDate: '2020-01-01' }), /Zukunft/);
+  await assert.rejects(call('create_contribution_run', { collectionDate: '2040-01-01' }), /Wochenende/);
   for (const number of ['0001', '0002']) await call('update_member', { member: number, changes: { iban: 'DE89370400440532013000', mandateReference: `M${number}`, mandateSignedAt: '2020-01-01' } });
   await call('update_member', { member: '0005', changes: { paymentMethod: 'b' } });
   const old = await call('create_contribution_run', { collectionDate: day });
@@ -177,7 +180,7 @@ test('Beitragslauf: Vorschau, kein Doppeleinzug, SEPA-Datei, Zahlungen', async (
   const file = async () => { const response = await fetch(`${base}/api/runs/${run.id}/sepa`, { method: 'POST', headers: basic, body: '{}' }); assert.equal(response.status, 200); return response.text(); };
   await call('update_member', { member: '0001', changes: { iban: null } });
   const xml = await file();
-  assert.match(xml, /<CtrlSum>130\.00<\/CtrlSum>/); assert.match(xml, /COBADEFFXXX/); assert.equal((xml.match(/<DrctDbtTxInf>/g)).length, 2);
+  assert.match(xml, /<CtrlSum>130\.00<\/CtrlSum>/); assert.match(xml, /COBADEFFXXX/); assert.ok(!/[äöüß]/i.test(xml)); assert.equal((xml.match(/<DrctDbtTxInf>/g)).length, 2);
   assert.equal(await file(), xml);
   await assert.rejects(call('undo_change', { changeId: redone.changeId }), /Konflikt/);
 
@@ -199,6 +202,35 @@ test('Beitragslauf: Vorschau, kein Doppeleinzug, SEPA-Datei, Zahlungen', async (
   const purge = await call('purge_member', { member: '0002' }); await call('purge_member', { member: '0002', confirmation: purge.confirmation });
   assert.ok((await call('get_contribution_run', { runId: run.id })).items.some((item) => item.name === 'Gelöschtes Mitglied' && item.amountCents === 5000));
   assert.ok(!(await call('list_changes', { limit: 200 })).changes.some((entry) => entry.summary.includes('Sonder Beitrag')));
+});
+
+test('Mandatsreferenz: leere werden ergänzt, bestehende bleiben', async () => {
+  const change = async (changes) => (await call('update_member', { member: '0001', changes })).member.mandateReference;
+  assert.equal(await change({ iban: 'DE89370400440532013000' }), 'M0001');
+  assert.equal(await change({ mandateReference: null }), '0001');
+});
+
+test('Statistik, Jubiläen, Ehrung und Briefe', async () => {
+  const { member } = await call('create_member', { firstName: 'Jubi', lastName: '<b>Lar', salutation: 'Frau', birthDate: '1967-03-01', entryDate: '2002-05-01', street: 'Weg 1', postalCode: '78465', city: 'Konstanz', contributionType: 'Inaktive/fördernde Mitglieder', paymentMethod: 'b' });
+  const list = await call('get_anniversaries', { year: 2027 });
+  assert.deepEqual(list.membership.map((entry) => [entry.memberNumber, entry.years, entry.date, entry.honored]), [[member.memberNumber, 25, '2027-05-01', false]]);
+  assert.equal(list.birthdays.find((entry) => entry.memberNumber === member.memberNumber).age, 60);
+  await call('record_honor', { member: member.memberNumber, years: 25, year: 2027 });
+  await assert.rejects(call('record_honor', { member: member.memberNumber, years: 25, year: 2027 }), /bereits/);
+  assert.equal((await call('get_anniversaries', { year: 2027 })).membership[0].honored, true);
+  const stats = await call('get_statistics', { date: '2027-12-31' });
+  assert.equal(stats.ageGroups.reduce((sum, group) => sum + group.total, 0), stats.members.total);
+  assert.equal(stats.development.at(-1).members, stats.members.total);
+  assert.equal(stats.ageGroups.find((group) => group.from === 41).w, 1);
+
+  await assert.rejects(call('save_letter_template', { name: 'X', subject: 'Y', body: '{{quatsch}}' }), /Platzhalter/);
+  const created = await call('create_letters', { templateId: 'anniversary', members: [member.memberNumber], letterDate: '2027-05-01' });
+  assert.equal(created.example.subject, '25 Jahre Mitgliedschaft'); assert.match(created.example.body, /^Sehr geehrte Frau/); assert.deepEqual(created.withoutAddress, []);
+  const page = await fetch(base + created.letter.printPath, { headers: basic }); const body = await page.text();
+  assert.equal(page.status, 200); assert.ok(body.includes('78465 Konstanz') && !body.includes('<b>Lar'));
+  await call('delete_letters', { letterId: created.letter.id });
+  assert.equal((await call('list_letters')).letters.length, 0);
+  await call('purge_member', { member: member.memberNumber }).catch(() => {}); await call('delete_member', { member: member.memberNumber });
 });
 
 test('SPG-Übernahme: Mitglieder und Beitragsläufe, mehrfach ohne Doppelte', async () => {
@@ -227,5 +259,5 @@ test('Sicherung ist vollständig und lesbar', () => {
   assert.equal(run.status, 0, run.stderr);
   const [file] = readdirSync(join(dataDir, 'backups'));
   const copy = new DatabaseSync(join(dataDir, 'backups', file), { readOnly: true });
-  assert.equal(copy.prepare('SELECT count(*) AS n FROM members').get().n, 5); copy.close();
+  assert.equal(copy.prepare('SELECT count(*) AS n FROM members').get().n, 6); copy.close();
 });

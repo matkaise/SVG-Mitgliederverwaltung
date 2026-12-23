@@ -52,17 +52,25 @@ const server = createServer(async (request, response) => {
       case 'GET runs/:id': return json(response, 200, store.getRun(id));
       case 'POST runs/:id/payments': { const { members, ...input } = await bodyJson(request); return json(response, 200, store.setPayments(id, members, input, 'app')); }
       case 'POST runs/:id/sepa': {
-        const { xml, messageId } = store.sepaFile(id, (await bodyJson(request)).format, 'app');
+        const { xml, messageId } = store.sepaFile(id, 'app');
         response.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8', 'Content-Disposition': `attachment; filename="${messageId}.xml"`, 'Content-Length': Buffer.byteLength(xml) });
         return response.end(xml);
       }
+      case 'GET statistics': return json(response, 200, store.getStatistics(url.searchParams.get('date') || undefined));
+      case 'GET anniversaries': return json(response, 200, store.getAnniversaries(url.searchParams.get('year') || undefined));
+      case 'POST members/:id/honors': { const { years, year } = await bodyJson(request); return json(response, 200, store.recordHonor(id, years, year, 'app')); }
+      case 'GET letter-templates': return json(response, 200, store.listTemplates());
+      case 'POST letter-templates': { const { id: _id, ...input } = await bodyJson(request); return json(response, 201, store.saveTemplate(input, 'app')); }
+      case 'PUT letter-templates/:id': return json(response, 200, store.saveTemplate({ ...await bodyJson(request), id }, 'app'));
+      case 'DELETE letter-templates/:id': return json(response, 200, store.deleteTemplate(id, 'app'));
+      case 'GET letters': return json(response, 200, store.listLetters());
+      case 'POST letters': return json(response, 201, store.createLetters(await bodyJson(request), 'app'));
+      case 'DELETE letters/:id': return json(response, 200, store.deleteLetter(id, 'app'));
+      case 'GET letters/:id/print': { const page = store.printLetters(id); response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return response.end(page); }
       case 'GET settings': return json(response, 200, { settings: store.getSettings() });
       case 'PUT settings': return json(response, 200, store.updateSettings(await bodyJson(request), 'app'));
       default:
     }
-    if (method === 'GET' && path === '/api/spg/status') return await spgStatus(response);
-    if (method === 'POST' && path === '/api/spg/import') return await importSpgMembers(response);
-    if (method === 'POST' && path === '/api/export/spg-backup') return await exportSpgBackup(response);
     return json(response, 404, { error: 'Nicht gefunden.' });
   } catch (error) {
     if (error instanceof AppError) return json(response, error.status, { error: error.message });
@@ -86,78 +94,6 @@ async function mcp(request, response) {
   if (!reply) { response.writeHead(202); return response.end(); }
   return json(response, 200, reply);
 }
-
-async function bridgeStatus() {
-  const base = process.env.SPG_BRIDGE_URL?.replace(/\/$/, '');
-  const token = process.env.SPG_BRIDGE_TOKEN;
-  if (!base || !token) return { connected: false, compatible: false, reason: 'Die Windows-SPG-Brücke ist noch nicht konfiguriert.' };
-  try {
-    const result = await fetch(`${base}/api/health`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000) });
-    if (!result.ok) return { connected: false, compatible: false, reason: `Brücke antwortet mit HTTP ${result.status}.` };
-    const data = await result.json();
-    const compatible = data.compatible === true
-      && data.sqlServerMajor === data.expectedSqlServerMajor
-      && data.databaseVersion === data.expectedDatabaseVersion
-      && data.mandant === 'GUT';
-    return { ...data, connected: true, compatible, writeCompatible: Boolean(compatible && data.writeCompatible), reason: compatible ? null : 'SQL-Server-Version, Datenbankformat oder Mandant stimmen nicht mit der geprüften SPG-Sicherung überein.' };
-  } catch {
-    return { connected: false, compatible: false, reason: 'Die Windows-SPG-Brücke ist nicht erreichbar.' };
-  }
-}
-
-async function spgStatus(response) {
-  const status = await bridgeStatus();
-  return json(response, status.compatible ? 200 : 503, status);
-}
-
-async function importSpgMembers(response) {
-  const status = await bridgeStatus();
-  if (!status.compatible) return json(response, 503, { error: status.reason, status });
-  const bridge = process.env.SPG_BRIDGE_URL.replace(/\/$/, '');
-  const result = await fetch(`${bridge}/api/members`, { headers: { Authorization: `Bearer ${process.env.SPG_BRIDGE_TOKEN}` }, signal: AbortSignal.timeout(120000) });
-  if (!result.ok) return json(response, 502, { error: `Die SPG-Brücke antwortet mit HTTP ${result.status}.` });
-  const payload = await result.json();
-  if (!Array.isArray(payload.members)) return json(response, 502, { error: 'Die SPG-Brücke hat keinen gültigen Mitgliederbestand geliefert.' });
-  return json(response, 200, store.importSpg(payload.members, 'app'));
-}
-
-async function exportSpgBackup(response) {
-  const status = await bridgeStatus();
-  if (!status.compatible) return json(response, 503, { error: status.reason, status });
-  const pendingMembers = store.listMembers().filter((member) => !member.spgSyncedAt);
-  if (pendingMembers.length > 0 && !status.writeCompatible) {
-    return json(response, 409, {
-      error: `Die Sicherung ist gesperrt: ${pendingMembers.length} Webapp-Datensätze warten auf den vollständigen SPG-Roundtrip und die Schreibfreigabe.`,
-    });
-  }
-  const bridge = process.env.SPG_BRIDGE_URL.replace(/\/$/, '');
-  if (pendingMembers.length > 0) {
-    const syncResult = await fetch(`${bridge}/api/members/sync`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${process.env.SPG_BRIDGE_TOKEN}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ members: pendingMembers }),
-      signal: AbortSignal.timeout(120000),
-    });
-    const syncBody = await syncResult.json();
-    if (!syncResult.ok || !syncBody.ok || !Array.isArray(syncBody.mappings)) {
-      return json(response, 502, { error: syncBody.error || 'Die SPG-Brücke konnte die Änderungen nicht speichern.' });
-    }
-    const now = new Date().toISOString();
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const mark = db.prepare('UPDATE members SET member_number=?, spg_synced_at=?, updated_at=? WHERE member_number=? AND spg_synced_at IS NULL');
-      for (const mapping of syncBody.mappings) mark.run(mapping.memberNumber, now, now, mapping.localMemberNumber);
-      db.exec('COMMIT');
-    } catch (error) { db.exec('ROLLBACK'); throw error; }
-  }
-  const result = await fetch(`${bridge}/api/backups`, { method: 'POST', headers: { Authorization: `Bearer ${process.env.SPG_BRIDGE_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ mandant: 'GUT', expectedSqlServerMajor: status.expectedSqlServerMajor, expectedDatabaseVersion: status.expectedDatabaseVersion }) });
-  if (!result.ok) return json(response, 502, { error: 'Die SPG-Brücke konnte keine geprüfte Sicherung erstellen.' });
-  response.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': result.headers.get('content-disposition') || `attachment; filename="GUT_${timestampCompact()}.zip"` });
-  const buffer = Buffer.from(await result.arrayBuffer());
-  response.end(buffer);
-}
-
-function timestampCompact(dateValue = new Date()) { return dateValue.toISOString().replace(/[-:.TZ]/g, '').slice(0, 14); }
 
 async function bodyJson(request) {
   const chunks = []; let size = 0;

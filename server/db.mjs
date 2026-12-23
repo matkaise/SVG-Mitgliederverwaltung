@@ -100,6 +100,21 @@ const migrations = [
     UNIQUE (member_id, year)
   );
   CREATE INDEX run_items_run ON run_items(run_id);`,
+  `ALTER TABLE club_settings ADD COLUMN sender_address TEXT;
+  ALTER TABLE club_settings ADD COLUMN letter_signature TEXT;
+  CREATE TABLE letter_templates (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, subject TEXT NOT NULL, body TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE letters (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+    letter_date TEXT NOT NULL, member_ids TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  INSERT INTO letter_templates VALUES
+    ('welcome', 'Begrüßung', 'Willkommen im Verein', '{{anrede}},' || char(10) || char(10) || 'herzlich willkommen im {{verein}}! Wir führen die Mitgliedschaft seit dem {{eintritt}} unter der Mitgliedsnummer {{mitgliedsnummer}}. Diese Nummer ist zugleich die Referenz des SEPA-Mandats.' || char(10) || char(10) || 'Der Jahresbeitrag beträgt derzeit {{beitrag}} ({{beitragsart}}).', datetime('now')),
+    ('anniversary', 'Jubiläum', '{{jahre}} Jahre Mitgliedschaft', '{{anrede}},' || char(10) || char(10) || 'seit {{jahre}} Jahren besteht die Mitgliedschaft im {{verein}}. Dafür danken wir herzlich und gratulieren zu diesem Jubiläum.', datetime('now')),
+    ('birthday', 'Geburtstag', 'Herzlichen Glückwunsch zum {{alter}}. Geburtstag', '{{anrede}},' || char(10) || char(10) || 'der {{verein}} gratuliert herzlich zum {{alter}}. Geburtstag und wünscht alles Gute, vor allem Gesundheit.', datetime('now')),
+    ('reminder', 'Beitragserinnerung', 'Offener Mitgliedsbeitrag', '{{anrede}},' || char(10) || char(10) || 'für die Mitgliedsnummer {{mitgliedsnummer}} ist noch ein Beitrag von {{offen}} offen. Bitte überweisen Sie den Betrag innerhalb von 14 Tagen oder melden Sie sich bei uns.' || char(10) || char(10) || 'Falls sich die Zahlung mit diesem Schreiben überschnitten hat, betrachten Sie es bitte als gegenstandslos.', datetime('now')),
+    ('farewell', 'Austrittsbestätigung', 'Bestätigung des Austritts', '{{anrede}},' || char(10) || char(10) || 'wir bestätigen den Austritt aus dem {{verein}} zum {{austritt}} (Mitgliedsnummer {{mitgliedsnummer}}).' || char(10) || char(10) || 'Vielen Dank für die gemeinsame Zeit.', datetime('now'));`,
 ];
 
 export function openDatabase(dataDir) {

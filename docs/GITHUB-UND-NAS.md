@@ -7,10 +7,10 @@ eingecheckt werden. Vor dem ersten Push prüfen:
 
 ```bash
 git status --short
-git grep -n -I -E 'IBAN|SPG_BRIDGE_TOKEN|ADMIN_PASSWORD'
+git grep -n -I -E 'IBAN|AGENT_TOKEN|ADMIN_PASSWORD'
 ```
 
-Die produktiven Dateien `.env`, `bridge-windows/config.json`, `data/` und
+Die produktiven Dateien `.env`, `data/` und
 Backups sind ignoriert.
 
 ## NAS
@@ -20,8 +20,6 @@ Voraussetzungen:
 - Docker Engine mit Compose
 - x86-64 oder ARM64 für die Webapp
 - persistenter Ordner für `./data`
-- erreichbarer Windows-Rechner oder Windows-VM mit SPG/SQL Server 2014 für die
-  strikte SPG-Sicherung
 
 Start:
 
