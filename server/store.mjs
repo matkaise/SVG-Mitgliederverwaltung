@@ -174,8 +174,7 @@ export function createStore(db) {
       complete.annualFeeCents ??= type.annual_fee_cents;
       const now = new Date().toISOString();
       const id = crypto.randomUUID(); const memberNumber = nextMemberNumber();
-      // Im Verein ist die Mitgliedsnummer zugleich die Mandatsreferenz.
-      complete.mandateReference ??= memberNumber;
+      complete.mandateReference ??= defaultReference(memberNumber);
       const row = write('member', id, { id, ...emptyDefaults, ...memberChanges(complete), member_number: memberNumber, created_at: now, updated_at: now });
       return { result: { member: toMember(row) }, summary: `${label(row)} angelegt` };
     });
@@ -191,8 +190,9 @@ export function createStore(db) {
         if (expectedUpdatedAt && before.updated_at !== expectedUpdatedAt) throw new AppError('Das Mitglied wurde inzwischen geändert. Bitte neu laden und erneut bearbeiten.', 409);
         const values = memberChanges(patch, before);
         // Bestehende Referenzen bleiben: Sie gehören zum unterschriebenen Mandat. Nur leere werden ergänzt.
-        if (['payment_method', 'iban', 'mandate_reference', 'mandate_signed_at'].some((column) => column in values) && !('mandate_reference' in values ? values.mandate_reference : before.mandate_reference)) values.mandate_reference = before.member_number;
+        if (['payment_method', 'iban', 'mandate_reference', 'mandate_signed_at'].some((column) => column in values) && !('mandate_reference' in values ? values.mandate_reference : before.mandate_reference)) values.mandate_reference = defaultReference(before.member_number);
         const changed = Object.keys(values).filter((column) => !same(before[column], values[column]));
+        if (changed.includes('mandate_reference')) values.previous_mandate_reference = changed.includes('mandate_signed_at') ? null : previousReference(before);
         if (changed.length) { values.spg_synced_at = null; changed.forEach((column) => touched.add(column)); }
         members.push(toMember(write('member', before.id, values)));
       }
@@ -224,7 +224,7 @@ export function createStore(db) {
       for (const { id } of db.prepare('SELECT id FROM run_items WHERE member_id = ?').all(row.id)) {
         db.prepare("UPDATE changes SET summary = 'Eintrag zu endgültig gelöschtem Mitglied' WHERE action = 'run.payment' AND id IN (SELECT change_id FROM change_rows WHERE entity = 'run_item' AND entity_id = ?) AND 1 = (SELECT count(*) FROM change_rows WHERE change_id = changes.id)").run(id);
         db.prepare("DELETE FROM change_rows WHERE entity = 'run_item' AND entity_id = ?").run(id);
-        db.prepare("UPDATE run_items SET name = 'Gelöschtes Mitglied', note = NULL, account_holder = NULL, iban = NULL, bic = NULL, mandate_reference = NULL, mandate_signed_at = NULL WHERE id = ?").run(id);
+        db.prepare("UPDATE run_items SET name = 'Gelöschtes Mitglied', note = NULL, account_holder = NULL, iban = NULL, bic = NULL, mandate_reference = NULL, mandate_signed_at = NULL, original_mandate_reference = NULL WHERE id = ?").run(id);
       }
       db.prepare('DELETE FROM members WHERE id = ?').run(row.id);
       db.prepare('INSERT INTO changes (at, actor, action, summary) VALUES (?, ?, ?, ?)').run(new Date().toISOString(), actor, 'member.purge', `Mitglied ${row.member_number} endgültig gelöscht`);
@@ -461,7 +461,7 @@ export function createStore(db) {
         write('run_item', `${id}:${row.id}`, {
           id: `${id}:${row.id}`, run_id: id, member_id: row.id, year: period, member_number: row.member_number, name: `${row.first_name} ${row.last_name}`,
           contribution_type: row.contribution_type, amount_cents: row.annual_fee_cents, payment_method: row.payment_method || 'b', status: debit ? 'paid' : 'open', paid_at: debit ? day : null,
-          ...(debit ? { account_holder: row.account_holder, iban: iban(row.iban), bic: row.bic, mandate_reference: row.mandate_reference, mandate_signed_at: row.mandate_signed_at } : {}), updated_at: now,
+          ...(debit ? { account_holder: row.account_holder, iban: iban(row.iban), bic: row.bic, mandate_reference: row.mandate_reference, mandate_signed_at: row.mandate_signed_at, original_mandate_reference: originalReference(row) } : {}), updated_at: now,
         });
       }
       return { result: { created: true, run: toRun(run) }, summary: `Beitragslauf ${period} angelegt: ${sepa.length} Lastschriften (${euro(sum(sepa))}), ${other.length} andere (${euro(sum(other))})` };
@@ -470,6 +470,19 @@ export function createStore(db) {
 
   // Der erste Abruf wird protokolliert. Danach lässt sich der Lauf nicht mehr versehentlich
   // rückgängig machen. Jeder weitere Abruf liefert dieselbe Datei mit derselben Nachrichten-ID.
+  // --- Mandatsreferenzen ---
+  // Im Verein ist die Mitgliedsnummer ohne führende Nullen zugleich die Mandatsreferenz.
+  const defaultReference = (memberNumber) => memberNumber.replace(/^0+(?=.)/, '');
+  const collectedWith = (memberId, reference) => Boolean(db.prepare("SELECT 1 FROM run_items WHERE member_id = ? AND payment_method = 's' AND mandate_reference = ?").get(memberId, reference));
+  // Die Bank kennt ein Mandat unter der zuletzt eingezogenen Referenz. Bei Einzügen aus der SPG ist sie nicht gespeichert.
+  function previousReference(row) {
+    if (!row.mandate_reference || collectedWith(row.id, row.mandate_reference)) return row.mandate_reference;
+    if (row.previous_mandate_reference) return row.previous_mandate_reference;
+    return db.prepare("SELECT 1 FROM run_items WHERE member_id = ? AND payment_method = 's' AND mandate_reference IS NULL").get(row.id) ? row.mandate_reference : null;
+  }
+  // Eine geänderte Referenz wird genau einmal gemeldet, beim ersten Einzug danach.
+  const originalReference = (row) => (row.previous_mandate_reference && row.previous_mandate_reference !== row.mandate_reference && !collectedWith(row.id, row.mandate_reference) ? row.previous_mandate_reference : null);
+
   function sepaFile(id, actor) {
     const run = findRun(id);
     if (!run.message_id) throw new AppError('Zu diesem Lauf gibt es keine SEPA-Datei.', 409);

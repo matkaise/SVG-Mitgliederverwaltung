@@ -71,7 +71,7 @@ test('MCP: Handshake, Werkzeugliste, Eingabeprüfung', async () => {
 
 test('Anlegen, Teiländerung, Protokoll und Rückgängig', async () => {
   const { member, changeId } = await call('create_member', { firstName: 'Nora', lastName: 'Neu', entryDate: '2026-01-01', contributionType: 'Inaktive/fördernde Mitglieder' });
-  assert.equal(member.memberNumber, '0005'); assert.equal(member.annualFeeCents, 1500); assert.equal(member.country, 'DE'); assert.equal(member.mandateReference, '0005');
+  assert.equal(member.memberNumber, '0005'); assert.equal(member.annualFeeCents, 1500); assert.equal(member.country, 'DE'); assert.equal(member.mandateReference, '5');
   const edit = await call('update_member', { member: '0005', changes: { city: 'Güttingen', customFields: { a: 1 } } });
   assert.equal(edit.member.city, 'Güttingen'); assert.equal(edit.member.lastName, 'Neu'); assert.deepEqual(edit.member.customFields, { a: 1 });
   assert.equal((await call('update_member', { member: '0005', changes: { city: 'Güttingen' } })).changeId, null);
@@ -207,7 +207,7 @@ test('Beitragslauf: Vorschau, kein Doppeleinzug, SEPA-Datei, Zahlungen', async (
 test('Mandatsreferenz: leere werden ergänzt, bestehende bleiben', async () => {
   const change = async (changes) => (await call('update_member', { member: '0001', changes })).member.mandateReference;
   assert.equal(await change({ iban: 'DE89370400440532013000' }), 'M0001');
-  assert.equal(await change({ mandateReference: null }), '0001');
+  assert.equal(await change({ mandateReference: null }), '1');
 });
 
 test('Statistik, Jubiläen, Ehrung und Briefe', async () => {
@@ -243,6 +243,25 @@ test('SPG-Übernahme: Mitglieder und Beitragsläufe, mehrfach ohne Doppelte', as
   const { runs } = await call('list_contribution_runs'); const imported = runs.find((entry) => entry.source === 'spg');
   assert.deepEqual([runs.length, imported.year, imported.total, imported.sepaFileAvailable], [2, 2025, { count: 2, cents: 3000 }, false]);
   assert.equal((await call('get_member', { member: '0100' })).member.payments.length, 1);
+});
+
+test('Geänderte Mandatsreferenz wird der Bank genau einmal gemeldet', async () => {
+  const amendments = async (year) => {
+    await new Promise((done) => { setTimeout(done, 1100); }); // Die Kennung der SEPA-Datei ist sekundengenau.
+    let day = `${year}-03-01`; while ([0, 6].includes(new Date(day).getUTCDay())) day = day.replace(/\d+$/, (part) => `0${Number(part) + 1}`);
+    const { confirmation } = await call('create_contribution_run', { collectionDate: day });
+    const { run } = await call('create_contribution_run', { collectionDate: day, confirmation });
+    const response = await fetch(`${base}/api/runs/${run.id}/sepa`, { method: 'POST', headers: basic, body: '{}' });
+    return [...(await response.text()).matchAll(/<MndtId>([^<]+)<\/MndtId><DtOfSgntr>[^<]+<\/DtOfSgntr>(?:<AmdmntInd>true<\/AmdmntInd><AmdmntInfDtls><OrgnlMndtId>([^<]+)<)?/g)].map((match) => [match[1], match[2]]);
+  };
+  const set = (changes) => call('update_member', { member: '0001', changes });
+  const next = new Date().getFullYear() + 2;
+  await set({ mandateReference: 'X' }); await set({ mandateReference: '1' });
+  assert.deepEqual((await amendments(next)).find(([id]) => id === '1'), ['1', 'M0001']);
+  assert.deepEqual((await amendments(next + 1)).find(([id]) => id === '1'), ['1', undefined]);
+  // Neue Unterschrift = neues Mandat, also keine Änderungsmeldung.
+  await set({ mandateReference: '1-neu', mandateSignedAt: '2026-01-01' });
+  assert.deepEqual((await amendments(next + 2)).find(([id]) => id === '1-neu'), ['1-neu', undefined]);
 });
 
 test('Heimnetz: fremde Seiten und öffentliche Domains werden abgewiesen', async () => {

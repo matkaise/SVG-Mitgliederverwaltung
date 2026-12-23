@@ -4,7 +4,7 @@ Selbst gehostete Vereinsverwaltung für Mitglieder, Beiträge, SEPA-Lastschrifte
 
 ## Funktionen
 
-- Mitglieder mit automatischer Mitgliedsnummer, die bei neuen Mitgliedern auch Mandatsreferenz ist
+- Mitglieder mit automatischer Mitgliedsnummer, die bei neuen Mitgliedern (ohne führende Nullen) auch Mandatsreferenz ist
 - Beitragsarten mit Jahressatz und Altersgrenzen
 - Beitragsläufe mit Schutz vor doppeltem Einzug, SEPA-Datei `pain.008.001.08` und Zahlungsstand
 - Einzel- und Serienbriefe mit Vorlagen, Druck nach DIN 5008 oder als PDF
