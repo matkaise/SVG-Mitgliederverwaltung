@@ -10,6 +10,10 @@ den Rückweg in SPG-VEREIN.
 - vollständige Mitgliedsmaske in acht Bereichen
 - persistente lokale SQLite-Datenbank im Docker-Volume
 - SEPA-Export als `pain.008.001.08` sowie Legacy-Format
+- Beitragsarten mit Jahressatz und Altersgrenzen, Änderung auf Wunsch für alle Mitglieder
+- Änderungsprotokoll mit Rückgängig
+- voller Agentenzugriff über MCP, siehe [docs/AGENTEN.md](docs/AGENTEN.md)
+- automatische, gesicherte Updates auf dem NAS
 - kennwortgeschützter Zugriff über HTTP Basic Auth
 - strenge SPG-Kompatibilitätsprüfung gegen die konfigurierte Live-SPG-Version
 - Windows-Brücke zur Erzeugung der echten SPG-ZIP-Struktur
@@ -42,8 +46,10 @@ Danach ist die Anwendung unter `http://localhost:3000` erreichbar.
 
 ```bash
 cp .env.example .env
+chmod 600 .env
 # .env bearbeiten und sichere Kennwörter/Adressen setzen
-docker compose up -d --build
+docker compose pull
+docker compose up -d --no-build
 ```
 
 Danach ist die Anwendung standardmäßig unter `http://NAS-IP:8180` erreichbar.

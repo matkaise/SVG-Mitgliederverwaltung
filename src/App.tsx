@@ -1,4 +1,4 @@
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, type FormEvent, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Dialog, DialogContent, DialogTrigger } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -6,7 +6,7 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 
-type View = 'overview' | 'members' | 'contributions' | 'sepa' | 'spg' | 'settings';
+type View = 'overview' | 'members' | 'contributions' | 'sepa' | 'spg' | 'changes' | 'settings';
 type MemberInput = {
   memberNumber?: string; salutation?: string; title?: string; firstName: string; lastName: string;
   gender?: string; birthDate?: string; street?: string; postalCode?: string; city?: string; country?: string;
@@ -17,20 +17,18 @@ type MemberInput = {
   sepaSequence?: string; functionName?: string; honors?: string; alternateAddress?: string; customFields?: string | Record<string, string>;
   notes?: string; privacyConsentAt?: string; imageConsent?: boolean; emailConsent?: boolean;
 };
-type Member = MemberInput & { id: string; memberNumber: string; spgSyncedAt?: string | null };
+type Member = MemberInput & { id: string; memberNumber: string; spgSyncedAt?: string | null; updatedAt?: string };
+type ContributionType = { code: string; name: string; annualFeeCents: number; minAge: number | null; maxAge: number | null; activeMembers: number; membersWithDifferentFee: number; annualTotalCents: number };
+type Change = { id: number; at: string; actor: string; action: string; summary: string; undoes: number | null; undoneBy: number | null; undoable: boolean };
 type BridgeStatus = { connected: boolean; compatible: boolean; writeCompatible?: boolean; sqlServerMajor?: number; databaseVersion?: number; expectedSqlServerMajor?: number; expectedDatabaseVersion?: number; mandant?: string; reason?: string | null };
 type Settings = Record<string, string>;
+type SaveMember = (input: Partial<MemberInput>, id?: string, expectedUpdatedAt?: string) => Promise<Member>;
 type MemberStatus = 'Aktiv' | 'Ausgetreten' | 'Prüfen';
 
-const contributionTypes = [
-  { code: '01', name: 'Erwachsene aktive Mitglieder', amount: 8000 },
-  { code: '02', name: 'Inaktive/fördernde Mitglieder', amount: 1500 },
-  { code: '03', name: 'Jugendliche bis 17 Jahren', amount: 6000 },
-  { code: '04', name: 'Familienmitgliedschaft', amount: 4000 },
-];
+const ContributionTypes = createContext<ContributionType[]>([]);
 const viewTitles: Record<View, string> = {
   overview: 'Übersicht', members: 'Mitglieder', contributions: 'Beiträge',
-  sepa: 'SEPA-Läufe', spg: 'SPG-Sicherung', settings: 'Einstellungen',
+  sepa: 'SEPA-Läufe', spg: 'SPG-Sicherung', changes: 'Protokoll', settings: 'Einstellungen',
 };
 const pageSize = 25;
 
@@ -38,16 +36,18 @@ export default function App() {
   const [view, setView] = useState<View>('members');
   const [members, setMembers] = useState<Member[]>([]);
   const [settings, setSettings] = useState<Settings>({});
+  const [types, setTypes] = useState<ContributionType[]>([]);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const reload = useCallback(async () => {
     try {
-      const response = await fetch('/api/members');
-      const data = (await response.json()) as { members?: Member[]; error?: string };
-      if (!response.ok) throw new Error(data.error || 'Bestand konnte nicht geladen werden.');
-      setMembers(data.members || []);
+      const [bestand, arten] = await Promise.all([
+        request<{ members: Member[] }>('GET', '/api/members'),
+        request<{ contributionTypes: ContributionType[] }>('GET', '/api/contribution-types'),
+      ]);
+      setMembers(bestand.members); setTypes(arten.contributionTypes); setError('');
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Bestand konnte nicht geladen werden.'); }
     finally { setLoading(false); }
   }, []);
@@ -58,41 +58,50 @@ export default function App() {
       setSettings(data.settings || {});
     } catch { /* Einstellungen sind für den Bestand nicht zwingend */ }
   }, []);
-  useEffect(() => { void reload(); void reloadSettings(); }, [reload, reloadSettings]);
-  async function saveMember(input: MemberInput, id?: string) {
-    const response = await fetch(id ? `/api/members/${id}` : '/api/members', { method: id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) });
-    const data = (await response.json()) as { member?: Member; error?: string };
-    if (!response.ok || !data.member) throw new Error(data.error || 'Das Mitglied konnte nicht gespeichert werden.');
-    setMembers((current) => id ? current.map((member) => member.id === id ? data.member! : member) : [...current, data.member!]);
-    setNotice(`${input.firstName} ${input.lastName} wurde gespeichert.`); setError(''); setView('members');
-    return data.member;
+  useEffect(() => {
+    void reload(); void reloadSettings();
+    // Agenten ändern den Bestand auch, während die Seite offen ist.
+    const refresh = () => { void reload(); };
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [reload, reloadSettings]);
+  async function saveMember(input: Partial<MemberInput>, id?: string, expectedUpdatedAt?: string) {
+    const { member } = await request<{ member: Member }>(id ? 'PUT' : 'POST', id ? `/api/members/${encodeURIComponent(id)}` : '/api/members', { ...input, expectedUpdatedAt });
+    await reload();
+    setNotice(`${member.firstName} ${member.lastName} wurde gespeichert.`); setError(''); setView('members');
+    return member;
+  }
+  async function deleteMember(member: Member) {
+    await request('DELETE', `/api/members/${encodeURIComponent(member.id)}`);
+    await reload(); setNotice(`${member.firstName} ${member.lastName} wurde gelöscht. Wiederherstellen über das Protokoll.`); setError('');
   }
   function search(value: string) { setQuery(value); if (value && view !== 'members') setView('members'); }
-  return <div className="grid min-h-screen bg-[var(--canvas)] text-[var(--ink)] lg:grid-cols-[246px_minmax(0,1fr)]">
+  return <ContributionTypes.Provider value={types}><div className="grid min-h-screen bg-[var(--canvas)] text-[var(--ink)] lg:grid-cols-[246px_minmax(0,1fr)]">
     <Sidebar view={view} setView={setView} members={members} clubName={settings.clubName} />
     <main className="flex min-w-0 flex-col">
-      <Topbar view={view} query={query} onQuery={search} onNew={() => setView('members')} />
+      <Topbar view={view} query={query} onQuery={search} onNew={() => setView('members')} onSave={saveMember} />
       <div className="w-full max-w-[1320px] px-5 pb-14 pt-6 md:px-7">
         <MobileNav view={view} setView={setView} />
         {(notice || error) && <Notice error={error}>{error || notice}</Notice>}
         {view === 'overview' && <Overview members={members} setView={setView} />}
-        {view === 'members' && <MembersView members={members} loading={loading} query={query} onSave={saveMember} />}
-        {view === 'contributions' && <ContributionsView members={members} />}
+        {view === 'members' && <MembersView members={members} loading={loading} query={query} onSave={saveMember} onDelete={deleteMember} />}
+        {view === 'contributions' && <ContributionsView onSaved={reload} />}
         {view === 'sepa' && <SepaView members={members} settings={settings} />}
         {view === 'spg' && <SpgView members={members} onImported={reload} />}
+        {view === 'changes' && <ChangesView onChanged={reload} />}
         {view === 'settings' && <SettingsView settings={settings} onSaved={reloadSettings} />}
       </div>
     </main>
-  </div>;
+  </div></ContributionTypes.Provider>;
 }
 
 function Sidebar({ view, setView, members, clubName }: { view: View; setView: (view: View) => void; members: Member[]; clubName?: string }) {
-  const active = members.filter((member) => !member.exitDate);
+  const active = members.filter((member) => !hasLeft(member));
   const withMandate = active.filter(usesSepa).length;
   const share = active.length ? Math.round((withMandate / active.length) * 100) : 0;
   const items: Array<[View, string]> = [
     ['overview', ''], ['members', String(members.length)], ['contributions', ''],
-    ['sepa', String(active.filter(usesSepa).length)], ['spg', String(members.filter((member) => !member.spgSyncedAt).length)], ['settings', ''],
+    ['sepa', String(active.filter(usesSepa).length)], ['spg', String(members.filter((member) => !member.spgSyncedAt).length)], ['changes', ''], ['settings', ''],
   ];
   return <aside className="sticky top-0 hidden h-screen flex-col bg-[var(--shell)] px-3.5 pb-3.5 pt-[18px] text-[var(--shell-fg)] lg:flex">
     <div className="flex items-center gap-[11px] px-2 pb-[18px] pt-1">
@@ -134,7 +143,7 @@ function Sidebar({ view, setView, members, clubName }: { view: View; setView: (v
   </aside>;
 }
 
-function Topbar({ view, query, onQuery, onNew }: { view: View; query: string; onQuery: (value: string) => void; onNew: () => void }) {
+function Topbar({ view, query, onQuery, onNew, onSave }: { view: View; query: string; onQuery: (value: string) => void; onNew: () => void; onSave: SaveMember }) {
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -151,7 +160,7 @@ function Topbar({ view, query, onQuery, onNew }: { view: View; query: string; on
         placeholder="Mitglied, Nummer, IBAN …" className="h-8 min-w-0 flex-1 border-0 bg-transparent text-[13px] outline-none" />
       <span className="rounded-[5px] bg-[var(--canvas)] px-[5px] py-0.5 font-mono text-[10px] text-[var(--muted-ink)]">⌘K</span>
     </div>
-    <MemberDialog onNew={onNew} trigger={<button className="h-[34px] rounded-[9px] bg-[var(--red)] px-3.5 text-[13px] font-semibold text-white shadow-[var(--shadow-red)] transition hover:bg-[var(--red-dark)] active:translate-y-px">Neues Mitglied</button>} />
+    <MemberDialog onNew={onNew} onSave={onSave} trigger={<button className="h-[34px] rounded-[9px] bg-[var(--red)] px-3.5 text-[13px] font-semibold text-white shadow-[var(--shadow-red)] transition hover:bg-[var(--red-dark)] active:translate-y-px">Neues Mitglied</button>} />
   </div>;
 }
 
@@ -163,7 +172,7 @@ function MobileNav({ view, setView }: { view: View; setView: (view: View) => voi
 }
 
 function Overview({ members, setView }: { members: Member[]; setView: (view: View) => void }) {
-  const active = members.filter((member) => !member.exitDate);
+  const active = members.filter((member) => !hasLeft(member));
   const pending = members.filter((member) => !member.spgSyncedAt).length;
   const mandates = active.filter(usesSepa);
   const target = active.reduce((sum, member) => sum + member.annualFeeCents, 0);
@@ -261,12 +270,12 @@ function Overview({ members, setView }: { members: Member[]; setView: (view: Vie
   </div>;
 }
 
-function MembersView({ members, loading, query, onSave }: { members: Member[]; loading: boolean; query: string; onSave: (input: MemberInput, id?: string) => Promise<Member> }) {
+function MembersView({ members, loading, query, onSave, onDelete }: { members: Member[]; loading: boolean; query: string; onSave: SaveMember; onDelete: (member: Member) => Promise<void> }) {
   const [filter, setFilter] = useState<'Alle' | 'Aktiv' | 'SEPA'>('Alle');
   const [page, setPage] = useState(1);
   const filtered = useMemo(() => members.filter((member) => {
     const hit = `${member.firstName} ${member.lastName} ${member.memberNumber} ${member.email || ''} ${member.iban || ''}`.toLowerCase().includes(query.toLowerCase());
-    const match = filter === 'Alle' || (filter === 'Aktiv' && !member.exitDate) || (filter === 'SEPA' && usesSepa(member));
+    const match = filter === 'Alle' || (filter === 'Aktiv' && !hasLeft(member)) || (filter === 'SEPA' && usesSepa(member));
     return hit && match;
   }), [members, query, filter]);
   useEffect(() => { setPage(1); }, [query, filter]);
@@ -312,7 +321,7 @@ function MembersView({ members, loading, query, onSave }: { members: Member[]; l
               const tone = statusTone(state);
               return <tr key={member.id} className="border-t border-[var(--line-softer)] transition-colors hover:bg-[var(--surface)]">
                 <td className="overflow-hidden px-3.5 py-[9px]">
-                  <MemberDialog member={member} onSave={onSave} trigger={<button className="flex w-full min-w-0 items-center gap-2.5 text-left">
+                  <MemberDialog member={member} onSave={onSave} onDelete={onDelete} trigger={<button className="flex w-full min-w-0 items-center gap-2.5 text-left">
                     <span className="grid size-[30px] flex-none place-items-center rounded-full text-[11px] font-semibold" style={{ background: state === 'Prüfen' ? 'var(--red-soft)' : 'var(--line-dim)', color: state === 'Prüfen' ? 'var(--red)' : 'var(--ink-2)' }}>{initials(member)}</span>
                     <span className="min-w-0 truncate text-[13.5px] font-medium">{member.firstName} {member.lastName}</span>
                   </button>} />
@@ -342,19 +351,28 @@ function MembersView({ members, loading, query, onSave }: { members: Member[]; l
   </div>;
 }
 
-function MemberDialog({ member, onSave, trigger, onNew }: { member?: Member; onSave?: (input: MemberInput, id?: string) => Promise<Member>; trigger: React.ReactElement; onNew?: () => void }) {
+function MemberDialog({ member, onSave, onDelete, trigger, onNew }: { member?: Member; onSave?: SaveMember; onDelete?: (member: Member) => Promise<void>; trigger: React.ReactElement; onNew?: () => void }) {
   const [open, setOpen] = useState(false); const [saving, setSaving] = useState(false); const [error, setError] = useState('');
+  // Stand beim Öffnen: Hat ein Agent das Mitglied inzwischen geändert, lehnt der Server das Speichern ab.
+  const [openedAt, setOpenedAt] = useState<string>();
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); if (!onSave) return; setSaving(true); setError('');
-    try { await onSave(memberInput(new FormData(event.currentTarget)), member?.id); setOpen(false); }
+    try { await onSave(memberInput(event.currentTarget), member?.id, openedAt); setOpen(false); }
     catch (reason) { setError(reason instanceof Error ? reason.message : 'Speichern fehlgeschlagen.'); }
     finally { setSaving(false); }
   }
+  async function remove() {
+    if (!member || !onDelete || !window.confirm(`${member.firstName} ${member.lastName} aus dem Bestand löschen? Für Austritte stattdessen das Austrittsdatum eintragen.`)) return;
+    setSaving(true); setError('');
+    try { await onDelete(member); setOpen(false); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Löschen fehlgeschlagen.'); }
+    finally { setSaving(false); }
+  }
   const filled = completeness(member);
-  return <Dialog open={open} onOpenChange={(next: boolean) => { setOpen(next); if (next) onNew?.(); }}>
+  return <Dialog open={open} onOpenChange={(next: boolean) => { setOpen(next); if (next) { setOpenedAt(member?.updatedAt); setError(''); onNew?.(); } }}>
     <DialogTrigger render={trigger} />
     <DialogContent showCloseButton={false} className="flex h-[calc(100vh-52px)] max-h-[calc(100vh-52px)] w-[min(980px,100%)] animate-sheet-in flex-col gap-0 overflow-hidden rounded-2xl p-0 shadow-[var(--shadow-sheet)] sm:max-w-[980px]">
-      <form onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
+      <form noValidate onSubmit={submit} className="flex min-h-0 flex-1 flex-col">
         <div className="flex flex-wrap items-start justify-between gap-5 border-b border-[var(--line-soft)] px-[22px] py-[18px]">
           <div className="flex min-w-0 items-center gap-[13px]">
             <span className="grid size-11 flex-none place-items-center rounded-full bg-[var(--red-soft)] text-[15px] font-semibold text-[var(--red)]">{member ? initials(member) : 'NM'}</span>
@@ -378,10 +396,10 @@ function MemberDialog({ member, onSave, trigger, onNew }: { member?: Member; onS
               <TabsTrigger key={value} value={value} className="h-[30px] flex-none whitespace-nowrap rounded-lg px-3 text-[12.5px] font-medium text-[var(--muted-ink)] transition hover:text-[var(--ink)] data-active:bg-white data-active:font-semibold data-active:text-[var(--ink)] data-active:shadow-[0_1px_3px_rgba(23,21,15,.12),var(--shadow-hair)]">{label}</TabsTrigger>)}
           </TabsList>
           <div className="min-h-0 flex-1 overflow-y-auto px-[22px] pb-7 pt-5">
-            <EditorTab value="base"><Field label="Mitgliedsnummer" name="memberNumber" defaultValue={member?.memberNumber} /><Field label="Anrede" name="salutation" defaultValue={member?.salutation} /><Field label="Titel" name="title" defaultValue={member?.title} /><Field label="Vorname" name="firstName" defaultValue={member?.firstName} required /><Field label="Nachname" name="lastName" defaultValue={member?.lastName} required /><SelectField label="Geschlecht" name="gender" defaultValue={member?.gender || ''} options={[['', 'Nicht angegeben'], ['m', 'Männlich'], ['w', 'Weiblich'], ['d', 'Divers']]} /><Field label="Geburtsdatum" name="birthDate" type="date" defaultValue={member?.birthDate} /><Field label="Eintritt" name="entryDate" type="date" defaultValue={member?.entryDate} required /><Field label="Austritt" name="exitDate" type="date" defaultValue={member?.exitDate} /><Field label="Austrittsgrund" name="exitReason" defaultValue={member?.exitReason} /><Field label="Straße" name="street" defaultValue={member?.street} wide /><Field label="PLZ" name="postalCode" defaultValue={member?.postalCode} /><Field label="Ort" name="city" defaultValue={member?.city} /><Field label="Land" name="country" defaultValue={member?.country || 'DE'} /></EditorTab>
+            <EditorTab value="base"><Field label="Mitgliedsnummer" name="memberNumber" defaultValue={member?.memberNumber} /><Field label="Anrede" name="salutation" defaultValue={member?.salutation} /><Field label="Titel" name="title" defaultValue={member?.title} /><Field label="Vorname" name="firstName" defaultValue={member?.firstName} required /><Field label="Nachname" name="lastName" defaultValue={member?.lastName} required /><SelectField label="Geschlecht" name="gender" defaultValue={member ? member.gender || '' : ''} options={[['', 'Nicht angegeben'], ['m', 'Männlich'], ['w', 'Weiblich'], ['d', 'Divers']]} /><Field label="Geburtsdatum" name="birthDate" type="date" defaultValue={member?.birthDate} /><Field label="Eintritt" name="entryDate" type="date" defaultValue={member?.entryDate} required /><Field label="Austritt" name="exitDate" type="date" defaultValue={member?.exitDate} /><Field label="Austrittsgrund" name="exitReason" defaultValue={member?.exitReason} /><Field label="Straße" name="street" defaultValue={member?.street} wide /><Field label="PLZ" name="postalCode" defaultValue={member?.postalCode} /><Field label="Ort" name="city" defaultValue={member?.city} /><Field label="Land" name="country" defaultValue={member ? member.country || '' : 'DE'} /></EditorTab>
             <EditorTab value="contact"><Field label="E-Mail" name="email" type="email" defaultValue={member?.email} wide /><Field label="Telefon privat" name="phonePrivate" defaultValue={member?.phonePrivate} /><Field label="Mobil" name="phoneMobile" defaultValue={member?.phoneMobile} /><Field label="Telefon dienstlich" name="phoneBusiness" defaultValue={member?.phoneBusiness} /><Field label="Homepage" name="website" type="url" defaultValue={member?.website} wide /></EditorTab>
-            <EditorTab value="bank"><SelectField label="Zahlart" name="paymentMethod" defaultValue={member?.paymentMethod || 's'} options={[['s', 'SEPA-Lastschrift'], ['r', 'Rechnung'], ['b', 'Bar'], ['l', 'Lastschrift (Altbestand)']]} /><Field label="Kontoinhaber" name="accountHolder" defaultValue={member?.accountHolder} /><Field label="IBAN" name="iban" defaultValue={member?.iban} wide /><Field label="BIC" name="bic" defaultValue={member?.bic} /><Field label="Mandatsreferenz" name="mandateReference" defaultValue={member?.mandateReference} /><Field label="Mandat vom" name="mandateSignedAt" type="date" defaultValue={member?.mandateSignedAt} /><SelectField label="Sequenz" name="sepaSequence" defaultValue={member?.sepaSequence || 'RCUR'} options={[['RCUR', 'Wiederkehrend (RCUR)'], ['FRST', 'Erstmalig (FRST)'], ['OOFF', 'Einmalig (OOFF)'], ['FNAL', 'Letztmalig (FNAL)']]} /></EditorTab>
-            <EditorTab value="fees"><Field label="Abteilung" name="department" defaultValue={member?.department || 'Fussball'} /><Field label="Abteilungseintritt" name="departmentEntryDate" type="date" defaultValue={member?.departmentEntryDate || member?.entryDate} /><SelectField label="Beitragsart" name="contributionType" defaultValue={member?.contributionType || contributionTypes[0].name} options={contributionTypes.map((item) => [item.name, `${item.code} · ${item.name}`])} /><Field label="Jahresbeitrag (€)" name="annualFee" type="number" step="0.01" defaultValue={String((member?.annualFeeCents ?? 8000) / 100)} required /><SelectField label="Zahlweise" name="paymentFrequency" defaultValue={member?.paymentFrequency || 'j'} options={[['m', 'Monatlich'], ['v', 'Vierteljährlich'], ['h', 'Halbjährlich'], ['j', 'Jährlich'], ['s', 'Sonderzahlweise']]} /></EditorTab>
+            <EditorTab value="bank"><SelectField label="Zahlart" name="paymentMethod" defaultValue={member ? member.paymentMethod || '' : 's'} options={[['s', 'SEPA-Lastschrift'], ['r', 'Rechnung'], ['b', 'Bar'], ['l', 'Lastschrift (Altbestand)']]} /><Field label="Kontoinhaber" name="accountHolder" defaultValue={member?.accountHolder} /><Field label="IBAN" name="iban" defaultValue={member?.iban} wide /><Field label="BIC" name="bic" defaultValue={member?.bic} /><Field label="Mandatsreferenz" name="mandateReference" defaultValue={member?.mandateReference} /><Field label="Mandat vom" name="mandateSignedAt" type="date" defaultValue={member?.mandateSignedAt} /><SelectField label="Sequenz" name="sepaSequence" defaultValue={member ? member.sepaSequence || '' : 'RCUR'} options={[['RCUR', 'Wiederkehrend (RCUR)'], ['FRST', 'Erstmalig (FRST)'], ['OOFF', 'Einmalig (OOFF)'], ['FNAL', 'Letztmalig (FNAL)']]} /></EditorTab>
+            <EditorTab value="fees"><Field label="Abteilung" name="department" defaultValue={member ? member.department || '' : 'Fussball'} /><Field label="Abteilungseintritt" name="departmentEntryDate" type="date" defaultValue={member?.departmentEntryDate} /><FeeFields member={member} /><SelectField label="Zahlweise" name="paymentFrequency" defaultValue={member ? member.paymentFrequency || '' : 'j'} options={[['m', 'Monatlich'], ['v', 'Vierteljährlich'], ['h', 'Halbjährlich'], ['j', 'Jährlich'], ['s', 'Sonderzahlweise']]} /></EditorTab>
             <EditorTab value="roles"><Field label="Funktion" name="functionName" defaultValue={member?.functionName} wide /><Area label="Ehrungen" name="honors" defaultValue={member?.honors} placeholder="Ehrung, Datum und Bemerkung" /></EditorTab>
             <EditorTab value="postal"><Area label="Abweichende Postanschrift" name="alternateAddress" defaultValue={member?.alternateAddress} placeholder="Anrede, Name, Zusatz, Straße, PLZ, Ort, Land" /></EditorTab>
             <EditorTab value="custom"><Area label="Benutzerfelder 01–10" name="customFields" defaultValue={typeof member?.customFields === 'string' ? member.customFields : JSON.stringify(member?.customFields || {}, null, 2)} placeholder={'{\n  "Benutzerfeld_01": "…"\n}'} /></EditorTab>
@@ -391,6 +409,7 @@ function MemberDialog({ member, onSave, trigger, onNew }: { member?: Member; onS
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-soft)] bg-[var(--surface)] px-[22px] py-3">
           <span className="text-[11.5px] text-[var(--muted-ink)]">{member?.spgSyncedAt ? `Zuletzt nach SPG geschrieben ${dateDe(member.spgSyncedAt.slice(0, 10))}` : 'Noch nicht nach SPG geschrieben'}</span>
           <div className="flex gap-2">
+            {member && onDelete && <button type="button" onClick={remove} disabled={saving} className="h-[34px] rounded-[9px] px-3.5 text-[13px] text-[var(--red-dark)] transition hover:bg-[var(--red-soft)]">Löschen</button>}
             <button type="button" onClick={() => setOpen(false)} className="h-[34px] rounded-[9px] bg-white px-3.5 text-[13px] shadow-[var(--shadow-hair)] transition hover:bg-[var(--line-softer)]">Abbrechen</button>
             <button type="submit" disabled={saving} className="h-[34px] rounded-[9px] bg-[var(--red)] px-4 text-[13px] font-semibold text-white shadow-[0_3px_10px_rgba(200,16,46,.32)] transition hover:bg-[var(--red-dark)] disabled:opacity-60">{saving ? 'Wird gespeichert …' : 'Speichern'}</button>
           </div>
@@ -400,29 +419,140 @@ function MemberDialog({ member, onSave, trigger, onNew }: { member?: Member; onS
   </Dialog>;
 }
 
-function ContributionsView({ members }: { members: Member[] }) {
-  const active = members.filter((member) => !member.exitDate);
-  const target = active.reduce((sum, member) => sum + member.annualFeeCents, 0);
-  const tiers = contributionTypes.map((item, index) => {
-    const assigned = active.filter((member) => member.contributionType === item.name);
-    const total = assigned.reduce((sum, member) => sum + member.annualFeeCents, 0);
-    return { ...item, count: assigned.length, total, share: target ? Math.round((total / target) * 100) : 0, fill: index === 0 ? 'var(--shell)' : index === 2 ? 'var(--red)' : 'var(--shell-badge)' };
-  });
+function FeeFields({ member }: { member?: Member }) {
+  const types = useContext(ContributionTypes);
+  const [name, setName] = useState(member ? member.contributionType || '' : types[0]?.name || '');
+  const [fee, setFee] = useState(String((member?.annualFeeCents ?? types[0]?.annualFeeCents ?? 0) / 100));
+  const known = types.some((item) => item.name === name);
+  return <>
+    <div><Label htmlFor="contributionType" className={labelClass}>Beitragsart</Label>
+      <NativeSelect id="contributionType" name="contributionType" value={name} className={fieldClass} onChange={(event) => {
+        setName(event.target.value);
+        const type = types.find((item) => item.name === event.target.value);
+        if (type) setFee(String(type.annualFeeCents / 100));
+      }}>
+        {!known && <NativeSelectOption value={name}>{name || 'Nicht erfasst'}</NativeSelectOption>}
+        {types.map((item) => <NativeSelectOption key={item.code} value={item.name}>{`${item.code} · ${item.name}`}</NativeSelectOption>)}
+      </NativeSelect></div>
+    <Field label="Jahresbeitrag (€)" name="annualFee" type="number" step="0.01" min="0" value={fee} onChange={(event: React.ChangeEvent<HTMLInputElement>) => setFee(event.target.value)} />
+  </>;
+}
+
+function ContributionsView({ onSaved }: { onSaved: () => Promise<void> }) {
+  const types = useContext(ContributionTypes);
+  const [message, setMessage] = useState('');
+  const target = types.reduce((sum, item) => sum + item.annualTotalCents, 0);
+  const active = types.reduce((sum, item) => sum + item.activeMembers, 0);
+  async function saved(text: string) { await onSaved(); setMessage(text); }
   return <div className="animate-fade-up">
-    <h1 className="text-[24px] font-semibold -tracking-[0.025em]">Beiträge</h1>
-    <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Jahressoll {euro(target)} aus {active.length} aktiven Mitgliedern</p>
+    <div className="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <h1 className="text-[24px] font-semibold -tracking-[0.025em]">Beiträge</h1>
+        <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Jahressoll {euro(target)} aus {active} aktiven Mitgliedern</p>
+      </div>
+      <TypeDialog onSaved={saved} trigger={<button className="h-9 rounded-[9px] bg-[var(--shell)] px-4 text-[13px] font-medium text-white shadow-[var(--shadow-ink)] transition hover:bg-[var(--shell-hover)]">Neue Beitragsart</button>} />
+    </div>
+    {message && <Notice>{message}</Notice>}
     <div className="mt-5 grid grid-cols-[repeat(auto-fit,minmax(255px,1fr))] gap-3.5">
-      {tiers.map((tier) => <div key={tier.code} className="rounded-[14px] bg-white px-[17px] py-4 shadow-[var(--shadow-card)]">
-        <div className="flex items-center justify-between gap-2.5">
-          <span className="rounded-md bg-[var(--red-soft)] px-[7px] py-[3px] font-mono text-[11px] text-[var(--red)]">{tier.code}</span>
-          <span className="whitespace-nowrap text-[12px] text-[var(--muted-ink)]">{tier.count} {tier.count === 1 ? 'Mitglied' : 'Mitglieder'}</span>
+      {types.map((tier, index) => {
+        const share = target ? Math.round((tier.annualTotalCents / target) * 100) : 0;
+        return <div key={tier.code} className="rounded-[14px] bg-white px-[17px] py-4 shadow-[var(--shadow-card)]">
+          <div className="flex items-center justify-between gap-2.5">
+            <span className="rounded-md bg-[var(--red-soft)] px-[7px] py-[3px] font-mono text-[11px] text-[var(--red)]">{tier.code}</span>
+            <span className="whitespace-nowrap text-[12px] text-[var(--muted-ink)]">{tier.activeMembers} {tier.activeMembers === 1 ? 'Mitglied' : 'Mitglieder'}</span>
+          </div>
+          <p className="mt-[13px] text-pretty text-[14.5px] font-semibold -tracking-[0.01em]">{tier.name}</p>
+          <p className="mt-[9px] whitespace-nowrap text-[23px] font-semibold -tracking-[0.025em] tabular-nums">{euro(tier.annualTotalCents)}</p>
+          <p className="mt-0.5 text-[12px] text-[var(--muted-ink)]">{euro(tier.annualFeeCents)} je Mitglied und Jahr</p>
+          <div className="mt-[13px] h-1.5 overflow-hidden rounded-full bg-[var(--line-softer)]"><div className="h-1.5 rounded-full" style={{ width: `${share}%`, background: index === 0 ? 'var(--shell)' : index === 2 ? 'var(--red)' : 'var(--shell-badge)' }} /></div>
+          <div className="mt-2 flex items-end justify-between gap-3">
+            <p className="text-[11.5px] text-[var(--muted-ink)]">{share} % des Jahressolls{tier.membersWithDifferentFee > 0 && <><br />{tier.membersWithDifferentFee} mit abweichendem Beitrag</>}</p>
+            <TypeDialog type={tier} onSaved={saved} trigger={<button className="h-7 rounded-[7px] bg-white px-2.5 text-[12px] shadow-[var(--shadow-hair)] transition hover:bg-[var(--shell)] hover:text-white">Ändern</button>} />
+          </div>
+        </div>;
+      })}
+    </div>
+  </div>;
+}
+
+function TypeDialog({ type, trigger, onSaved }: { type?: ContributionType; trigger: React.ReactElement; onSaved: (text: string) => Promise<void> }) {
+  const [open, setOpen] = useState(false); const [error, setError] = useState(''); const [saving, setSaving] = useState(false);
+  const [fee, setFee] = useState('');
+  const cents = Math.round(Number(fee) * 100);
+  const onStandard = type ? type.activeMembers - type.membersWithDifferentFee : 0;
+  const feeChanged = Boolean(type) && fee !== '' && cents !== type!.annualFeeCents;
+  async function run(work: () => Promise<string>) {
+    setSaving(true); setError('');
+    try { const text = await work(); setOpen(false); await onSaved(text); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Speichern fehlgeschlagen.'); }
+    finally { setSaving(false); }
+  }
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); const data = new FormData(event.currentTarget);
+    void run(async () => {
+      if (fee === '') throw new Error('Der Jahresbeitrag fehlt.');
+      const result = await request<{ membersAffected: number }>(type ? 'PUT' : 'POST', type ? `/api/contribution-types/${encodeURIComponent(type.code)}` : '/api/contribution-types', {
+        name: formText(data, 'typeName'), annualFeeCents: cents, minAge: formText(data, 'minAge'), maxAge: formText(data, 'maxAge'), applyToMembers: data.has('applyToMembers'),
+      });
+      return `Beitragsart gespeichert.${result.membersAffected ? ` Mitglieder angepasst: ${result.membersAffected}.` : ''}`;
+    });
+  }
+  return <Dialog open={open} onOpenChange={(next: boolean) => { setOpen(next); if (next) { setError(''); setFee(type ? String(type.annualFeeCents / 100) : ''); } }}>
+    <DialogTrigger render={trigger} />
+    <DialogContent showCloseButton={false} className="w-[min(480px,calc(100%-32px))] rounded-2xl p-5 shadow-[var(--shadow-sheet)] sm:max-w-[480px]">
+      <form onSubmit={submit}>
+        <h2 className="text-[19px] font-semibold -tracking-[0.02em]">{type ? 'Beitragsart ändern' : 'Neue Beitragsart'}</h2>
+        {error && <Notice error={error}>{error}</Notice>}
+        <div className="mt-4 grid grid-cols-2 gap-x-[18px] gap-y-3.5">
+          <Field label="Bezeichnung" name="typeName" defaultValue={type?.name} wide required maxLength={70} />
+          <Field label="Jahresbeitrag (€)" name="typeFee" type="number" step="0.01" min="0" wide required value={fee} onChange={(event: React.ChangeEvent<HTMLInputElement>) => setFee(event.target.value)} />
+          <Field label="Mindestalter" name="minAge" type="number" min="0" max="120" defaultValue={type?.minAge ?? ''} placeholder="Keines" />
+          <Field label="Höchstalter" name="maxAge" type="number" min="0" max="120" defaultValue={type?.maxAge ?? ''} placeholder="Keines" />
+          {feeChanged && onStandard > 0 && <div className="col-span-2">
+            <Check label={`Auch für aktive Mitglieder übernehmen, die bisher ${euro(type!.annualFeeCents)} zahlen (${onStandard})`} name="applyToMembers" defaultChecked />
+            {type!.membersWithDifferentFee > 0 && <p className="mt-2 text-[12px] text-[var(--muted-ink)]">Abweichende Einzelbeiträge ({type!.membersWithDifferentFee}) bleiben unverändert.</p>}
+          </div>}
         </div>
-        <p className="mt-[13px] text-pretty text-[14.5px] font-semibold -tracking-[0.01em]">{tier.name}</p>
-        <p className="mt-[9px] whitespace-nowrap text-[23px] font-semibold -tracking-[0.025em] tabular-nums">{euro(tier.total)}</p>
-        <p className="mt-0.5 text-[12px] text-[var(--muted-ink)]">{euro(tier.amount)} je Mitglied und Jahr</p>
-        <div className="mt-[13px] h-1.5 overflow-hidden rounded-full bg-[var(--line-softer)]"><div className="h-1.5 rounded-full" style={{ width: `${tier.share}%`, background: tier.fill }} /></div>
-        <p className="mt-2 text-[11.5px] text-[var(--muted-ink)]">{tier.share} % des Jahressolls</p>
+        <div className="mt-5 flex justify-end gap-2">
+          {type && type.activeMembers === 0 && <button type="button" disabled={saving} onClick={() => { if (window.confirm(`Beitragsart „${type.name}“ löschen?`)) void run(async () => { await request('DELETE', `/api/contribution-types/${encodeURIComponent(type.code)}`); return 'Beitragsart gelöscht.'; }); }} className="mr-auto h-[34px] rounded-[9px] px-3.5 text-[13px] text-[var(--red-dark)] transition hover:bg-[var(--red-soft)]">Löschen</button>}
+          <button type="button" onClick={() => setOpen(false)} className="h-[34px] rounded-[9px] bg-white px-3.5 text-[13px] shadow-[var(--shadow-hair)] transition hover:bg-[var(--line-softer)]">Abbrechen</button>
+          <button type="submit" disabled={saving} className="h-[34px] rounded-[9px] bg-[var(--red)] px-4 text-[13px] font-semibold text-white transition hover:bg-[var(--red-dark)] disabled:opacity-60">Speichern</button>
+        </div>
+      </form>
+    </DialogContent>
+  </Dialog>;
+}
+
+function ChangesView({ onChanged }: { onChanged: () => Promise<void> }) {
+  const [changes, setChanges] = useState<Change[]>([]); const [more, setMore] = useState(false); const [loaded, setLoaded] = useState(false);
+  const [message, setMessage] = useState(''); const [error, setError] = useState('');
+  const load = useCallback(async (beforeId?: number) => {
+    try {
+      const data = await request<{ changes: Change[] }>('GET', `/api/changes${beforeId ? `?beforeId=${beforeId}` : ''}`);
+      setChanges((current) => beforeId ? [...current, ...data.changes] : data.changes); setMore(data.changes.length === 50); setLoaded(true);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Das Protokoll konnte nicht geladen werden.'); }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  async function undo(change: Change) {
+    if (!window.confirm(`Rückgängig machen?\n\n${change.summary}`)) return;
+    try { await request('POST', `/api/changes/${change.id}/undo`); setMessage('Änderung rückgängig gemacht.'); setError(''); await Promise.all([load(), onChanged()]); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Rückgängig fehlgeschlagen.'); }
+  }
+  return <div className="animate-fade-up">
+    <h1 className="text-[24px] font-semibold -tracking-[0.025em]">Protokoll</h1>
+    <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Alle Änderungen aus der App und durch Agenten</p>
+    {(message || error) && <Notice error={error}>{error || message}</Notice>}
+    <div className="mt-5 overflow-hidden rounded-[14px] bg-white shadow-[var(--shadow-card)]">
+      {loaded && !changes.length && <p className="px-6 py-16 text-center text-[13.5px] text-[var(--muted-ink)]">Noch keine Änderungen.</p>}
+      {changes.map((change) => <div key={change.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-[var(--line-softer)] px-4 py-3 first:border-t-0">
+        <span className={`rounded-md px-[7px] py-[3px] font-mono text-[11px] ${change.actor === 'agent' ? 'bg-[var(--red-soft)] text-[var(--red)]' : 'bg-[var(--line-dim)] text-[var(--ink-2)]'}`}>{change.actor === 'agent' ? 'Agent' : 'App'}</span>
+        <div className="min-w-[200px] flex-1">
+          <p className="break-words text-[13.5px]">{change.summary}</p>
+          <p className="mt-0.5 text-[12px] text-[var(--muted-ink)]">{new Intl.DateTimeFormat('de-DE', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(change.at))}{change.undoneBy && ' · rückgängig gemacht'}</p>
+        </div>
+        {change.undoable && <button onClick={() => undo(change)} className="h-7 rounded-[7px] bg-white px-2.5 text-[12px] shadow-[var(--shadow-hair)] transition hover:bg-[var(--shell)] hover:text-white">Rückgängig</button>}
       </div>)}
+      {more && <button onClick={() => load(changes[changes.length - 1].id)} className="w-full border-t border-[var(--line-soft)] bg-[var(--surface)] py-3 text-[12.5px]">Ältere anzeigen</button>}
     </div>
   </div>;
 }
@@ -602,13 +732,14 @@ function SettingsView({ settings, onSaved }: { settings: Settings; onSaved: () =
 const fieldClass = 'mt-1.5 h-9 w-full rounded-[9px] border-0 bg-[var(--surface)] px-[11px] text-[13.5px] shadow-[var(--shadow-hair)] outline-none focus-visible:bg-white focus-visible:shadow-[0_0_0_3px_rgba(200,16,46,.18)]';
 const labelClass = 'block text-[11.5px] font-medium text-[var(--muted-ink)]';
 
-function EditorTab({ value, children }: { value: string; children: React.ReactNode }) { return <TabsContent value={value}><div className="grid min-h-[340px] grid-cols-[repeat(auto-fit,minmax(215px,1fr))] gap-x-[18px] gap-y-3.5 content-start">{children}</div></TabsContent>; }
+function EditorTab({ value, children }: { value: string; children: React.ReactNode }) { return <TabsContent value={value} keepMounted><div className="grid min-h-[340px] grid-cols-[repeat(auto-fit,minmax(215px,1fr))] gap-x-[18px] gap-y-3.5 content-start">{children}</div></TabsContent>; }
 function Field({ label, name, type = 'text', required = false, wide = false, ...props }: { label: string; name: string; type?: string; required?: boolean; wide?: boolean; [key: string]: unknown }) {
   const automaticMemberNumber = name === 'memberNumber';
   return <div className={wide ? 'sm:col-span-2' : ''}><Label htmlFor={name} className={labelClass}>{label}</Label><Input id={name} name={name} type={type} required={required} className={fieldClass} placeholder={automaticMemberNumber ? 'Wird automatisch vergeben' : 'Noch nicht erfasst'} {...props} readOnly={automaticMemberNumber} /></div>;
 }
 function SelectField({ label, name, options, defaultValue }: { label: string; name: string; options: string[][]; defaultValue?: string }) {
-  return <div><Label htmlFor={name} className={labelClass}>{label}</Label><NativeSelect id={name} name={name} defaultValue={defaultValue} className={fieldClass}>{options.map(([value, title]) => <NativeSelectOption key={value} value={value}>{title}</NativeSelectOption>)}</NativeSelect></div>;
+  const known = options.some(([value]) => value === (defaultValue || ''));
+  return <div><Label htmlFor={name} className={labelClass}>{label}</Label><NativeSelect id={name} name={name} defaultValue={defaultValue} className={fieldClass}>{!known && <NativeSelectOption value={defaultValue || ''}>{defaultValue || 'Nicht erfasst'}</NativeSelectOption>}{options.map(([value, title]) => <NativeSelectOption key={value} value={value}>{title}</NativeSelectOption>)}</NativeSelect></div>;
 }
 function Area({ label, name, defaultValue, placeholder }: { label: string; name: string; defaultValue?: string; placeholder?: string }) {
   return <div className="sm:col-span-2 lg:col-span-3"><Label htmlFor={name} className={labelClass}>{label}</Label><Textarea id={name} name={name} defaultValue={defaultValue} placeholder={placeholder} className="mt-1.5 min-h-36 rounded-[9px] border-0 bg-[var(--surface)] px-[11px] py-2.5 text-[13.5px] shadow-[var(--shadow-hair)] outline-none focus-visible:bg-white focus-visible:shadow-[0_0_0_3px_rgba(200,16,46,.18)]" /></div>;
@@ -620,9 +751,10 @@ function Notice({ error, children }: { error?: string; children: React.ReactNode
   return <div className="mt-5 rounded-[11px] px-3.5 py-3 text-[13px] font-medium" style={{ background: error ? 'var(--red-soft)' : 'var(--ok-bg)', color: error ? 'var(--red-dark)' : 'var(--ok-fg)', boxShadow: `0 0 0 1px ${error ? 'var(--red-ring)' : 'rgba(63,97,48,.18)'}` }}>{children}</div>;
 }
 
+function hasLeft(member: Member) { return Boolean(member.exitDate) && member.exitDate! <= new Date().toLocaleDateString('sv-SE'); }
 function usesSepa(member: Member) { return member.paymentMethod === 's' && Boolean(member.iban); }
 function memberStatus(member: Member): MemberStatus {
-  if (member.exitDate) return 'Ausgetreten';
+  if (hasLeft(member)) return 'Ausgetreten';
   if (member.paymentMethod === 's' && (!member.iban || !member.mandateSignedAt)) return 'Prüfen';
   return 'Aktiv';
 }
@@ -655,7 +787,7 @@ function upcomingMoments(members: Member[]) {
   const inMonth = (value?: string) => Boolean(value) && new Date(`${value}T12:00:00Z`).getMonth() === month;
   const moments: Array<{ key: string; tag: string; kind: string; name: string; detail: string; date: string; highlight: boolean }> = [];
   for (const member of members) {
-    if (member.exitDate) continue;
+    if (hasLeft(member)) continue;
     const name = `${member.firstName} ${member.lastName}`;
     if (inMonth(member.entryDate)) {
       const years = now.getFullYear() - new Date(member.entryDate).getFullYear();
@@ -686,7 +818,20 @@ function pad(value: number) { return String(value).padStart(2, '0'); }
 function today() { return new Intl.DateTimeFormat('de-DE', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date()); }
 function monthLabel() { return new Intl.DateTimeFormat('de-DE', { month: 'long', year: 'numeric' }).format(new Date()); }
 
-function memberInput(data: FormData): MemberInput { return { memberNumber: formText(data, 'memberNumber'), salutation: formText(data, 'salutation'), title: formText(data, 'title'), firstName: formText(data, 'firstName'), lastName: formText(data, 'lastName'), gender: formText(data, 'gender'), birthDate: formText(data, 'birthDate'), street: formText(data, 'street'), postalCode: formText(data, 'postalCode'), city: formText(data, 'city'), country: formText(data, 'country'), phonePrivate: formText(data, 'phonePrivate'), phoneMobile: formText(data, 'phoneMobile'), phoneBusiness: formText(data, 'phoneBusiness'), email: formText(data, 'email'), website: formText(data, 'website'), entryDate: formText(data, 'entryDate'), exitDate: formText(data, 'exitDate'), exitReason: formText(data, 'exitReason'), department: formText(data, 'department'), departmentEntryDate: formText(data, 'departmentEntryDate'), contributionType: formText(data, 'contributionType'), annualFeeCents: Math.round(Number(data.get('annualFee')) * 100), paymentFrequency: formText(data, 'paymentFrequency'), paymentMethod: formText(data, 'paymentMethod'), accountHolder: formText(data, 'accountHolder'), iban: formText(data, 'iban'), bic: formText(data, 'bic'), mandateReference: formText(data, 'mandateReference'), mandateSignedAt: formText(data, 'mandateSignedAt'), sepaSequence: formText(data, 'sepaSequence'), functionName: formText(data, 'functionName'), honors: formText(data, 'honors'), alternateAddress: formText(data, 'alternateAddress'), customFields: formText(data, 'customFields'), notes: formText(data, 'notes'), privacyConsentAt: formText(data, 'privacyConsentAt'), imageConsent: data.get('imageConsent') === 'on', emailConsent: data.get('emailConsent') === 'on' }; }
+// Nur Felder senden, die im Formular stehen: Ein fehlendes Feld darf nie als „leer“ gespeichert werden.
+function memberInput(form: HTMLFormElement): Partial<MemberInput> {
+  const data = new FormData(form); const input: Record<string, unknown> = {};
+  for (const [key, value] of data) if (key !== 'annualFee' && typeof value === 'string') input[key] = value;
+  for (const key of ['imageConsent', 'emailConsent']) if (form.elements.namedItem(key)) input[key] = data.has(key);
+  if (data.has('annualFee')) input.annualFeeCents = data.get('annualFee') === '' ? null : Math.round(Number(data.get('annualFee')) * 100);
+  return input as Partial<MemberInput>;
+}
+async function request<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+  const response = await fetch(path, { method, headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined });
+  const data = await response.json().catch(() => ({})) as T & { error?: string };
+  if (!response.ok) throw new Error(data.error || `Der Server antwortet mit HTTP ${response.status}.`);
+  return data;
+}
 function formText(data: FormData, key: string) { const value = data.get(key); return typeof value === 'string' ? value : ''; }
 function initials(member: Member) { return `${member.firstName[0] || ''}${member.lastName[0] || ''}`.toUpperCase(); }
 function dateDe(value?: string) { return value ? new Intl.DateTimeFormat('de-DE').format(new Date(`${value}T12:00:00Z`)) : '–'; }

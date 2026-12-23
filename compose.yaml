@@ -9,9 +9,21 @@ services:
       - "${APP_PORT:-8180}:3000"
     volumes:
       - ./data:/data
+    networks:
+      default: {}
+      # Nur das NAS-Sammelportal hängt sich hier an und ruft /mcp auf.
+      portal:
+        aliases: [mitglieder-origin]
+    labels:
+      # Updates übernimmt deploy/update.sh mit Sicherung und Rückkehr.
+      com.centurylinklabs.watchtower.enable: "false"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
-      interval: 30s
+      interval: 15s
       timeout: 5s
       retries: 3
       start_period: 10s
+
+networks:
+  portal:
+    name: mitglieder_portal

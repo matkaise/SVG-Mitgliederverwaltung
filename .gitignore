@@ -9,3 +9,5 @@ data/*
 Thumbs.db
 work/
 bridge-windows/config.json
+.update*
+.mitglieder-update.cron
