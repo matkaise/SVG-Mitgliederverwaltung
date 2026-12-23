@@ -1,6 +1,7 @@
 // Gesamte Fachlogik. Die Weboberfläche und die Agenten benutzen dieselben Funktionen,
 // jede Änderung läuft durch change() und landet damit im Protokoll.
 import { createHash } from 'node:crypto';
+import { createSepaXml } from './sepa.mjs';
 import { AppError, ageOn, date, iban, integer, safeJson, text, today, validIban } from './values.mjs';
 
 // API-Name, Spalte, Höchstlänge
@@ -39,7 +40,9 @@ const labels = {
   privacyConsentAt: 'DSGVO-Zustimmung', imageConsent: 'Bildfreigabe', emailConsent: 'E-Mail-Freigabe', annualFeeCents: 'Jahresbeitrag', clubName: 'Vereinsname', creditorId: 'Gläubiger-ID', sepaMessagePrefix: 'Nachrichtenkürzel',
 };
 const settingFields = [['clubName', 'club_name', 70], ['creditorId', 'creditor_id', 35], ['iban', 'iban', 34], ['bic', 'bic', 11], ['sepaMessagePrefix', 'sepa_message_prefix', 20]];
-const entities = { member: ['members', 'id'], contribution_type: ['contribution_types', 'code'], settings: ['club_settings', 'id'] };
+const entities = { member: ['members', 'id'], contribution_type: ['contribution_types', 'code'], settings: ['club_settings', 'id'], run: ['contribution_runs', 'id'], run_item: ['run_items', 'id'] };
+const paymentLabels = { open: 'offen', paid: 'bezahlt', returned: 'Rücklastschrift', waived: 'erlassen' };
+export const paymentStates = Object.keys(paymentLabels);
 export const issueNames = ['no_email', 'no_birth_date', 'no_entry_date', 'no_address', 'no_house_number', 'no_contribution_type', 'sepa_incomplete', 'age_mismatch', 'fee_differs'];
 
 export function toMember(row) {
@@ -212,6 +215,12 @@ export function createStore(db) {
     try {
       db.prepare(`UPDATE changes SET summary = 'Eintrag zu endgültig gelöschtem Mitglied' WHERE id IN (SELECT change_id FROM change_rows WHERE entity = 'member' AND entity_id = ?) AND 1 = (SELECT count(DISTINCT entity_id) FROM change_rows WHERE change_id = changes.id)`).run(row.id);
       db.prepare("DELETE FROM change_rows WHERE entity = 'member' AND entity_id = ?").run(row.id);
+      // Beträge und Buchungsjahre bleiben als Beleg, alles Persönliche geht.
+      for (const { id } of db.prepare('SELECT id FROM run_items WHERE member_id = ?').all(row.id)) {
+        db.prepare("UPDATE changes SET summary = 'Eintrag zu endgültig gelöschtem Mitglied' WHERE action = 'run.payment' AND id IN (SELECT change_id FROM change_rows WHERE entity = 'run_item' AND entity_id = ?) AND 1 = (SELECT count(*) FROM change_rows WHERE change_id = changes.id)").run(id);
+        db.prepare("DELETE FROM change_rows WHERE entity = 'run_item' AND entity_id = ?").run(id);
+        db.prepare("UPDATE run_items SET name = 'Gelöschtes Mitglied', note = NULL, account_holder = NULL, iban = NULL, bic = NULL, mandate_reference = NULL, mandate_signed_at = NULL WHERE id = ?").run(id);
+      }
       db.prepare('DELETE FROM members WHERE id = ?').run(row.id);
       db.prepare('INSERT INTO changes (at, actor, action, summary) VALUES (?, ?, ?, ?)').run(new Date().toISOString(), actor, 'member.purge', `Mitglied ${row.member_number} endgültig gelöscht`);
       db.exec('COMMIT');
@@ -264,6 +273,7 @@ export function createStore(db) {
     return {
       date: today(), activeMembers: active.length, exitedMembers: rows.filter((row) => !row.archived_at && !isActive(row)).length, deletedMembers: rows.filter((row) => row.archived_at).length,
       annualTargetCents: active.reduce((sum, row) => sum + row.annual_fee_cents, 0), contributionTypes: listTypes(), issuesAmongActive: issues,
+      openPayments: openPayments(), lastRun: listRuns().runs[0] ?? null,
       missingClubSettings: ['creditorId', 'iban', 'bic'].filter((key) => !settings[key]),
     };
   }
@@ -385,12 +395,123 @@ export function createStore(db) {
     }, id);
   }
 
-  function sepaCandidates() { return allMembers().filter((row) => !row.archived_at && row.payment_method === 's' && !row.exit_date && row.annual_fee_cents > 0); }
-  function previewSepa() {
-    const rows = sepaCandidates(); const settings = getSettings();
-    const incomplete = rows.filter((row) => !validIban(row.iban) || !row.mandate_reference || !row.mandate_signed_at);
-    const missing = ['creditorId', 'iban', 'bic'].filter((key) => !settings[key]);
-    return { transactions: rows.length, totalCents: rows.reduce((sum, row) => sum + row.annual_fee_cents, 0), missingClubSettings: missing, incompleteMembers: incomplete.map((row) => ({ memberNumber: row.member_number, firstName: row.first_name, lastName: row.last_name })), ready: rows.length > 0 && !missing.length && !incomplete.length, note: 'Bereits eingezogene Beiträge werden noch nicht erfasst. Vor jedem Einzug prüfen, ob das Jahr schon eingezogen wurde.' };
+  // --- Beitragsläufe ---
+  const toRun = (row) => {
+    const items = db.prepare('SELECT status, payment_method, amount_cents FROM run_items WHERE run_id = ?').all(row.id);
+    const total = (match) => { const found = items.filter(match); return { count: found.length, cents: found.reduce((sum, item) => sum + item.amount_cents, 0) }; };
+    return {
+      id: row.id, year: row.year, collectionDate: row.collection_date, source: row.source, exportedAt: row.exported_at, createdAt: row.created_at,
+      total: total(() => true), sepa: total((item) => item.payment_method === 's'), other: total((item) => item.payment_method !== 's'),
+      paid: total((item) => item.status === 'paid'), open: total((item) => item.status === 'open'), returned: total((item) => item.status === 'returned'), waived: total((item) => item.status === 'waived'),
+      sepaFileAvailable: Boolean(row.message_id),
+    };
+  };
+  const toItem = (row) => ({ memberId: row.member_id, memberNumber: row.member_number, name: row.name, year: row.year, contributionType: row.contribution_type, amountCents: row.amount_cents, paymentMethod: row.payment_method, status: row.status, paidAt: row.paid_at, note: row.note });
+  const listRuns = () => ({ runs: db.prepare('SELECT * FROM contribution_runs ORDER BY collection_date DESC, created_at DESC').all().map(toRun) });
+  function findRun(id) { const row = rowOf('run', id); if (!row) throw new AppError('Beitragslauf nicht gefunden.', 404); return row; }
+  function getRun(id, status) {
+    const row = findRun(id);
+    const items = db.prepare('SELECT * FROM run_items WHERE run_id = ? ORDER BY name COLLATE NOCASE').all(id).filter((item) => !status || item.status === status);
+    return { run: toRun(row), items: items.map(toItem) };
+  }
+  function openPayments() {
+    const { count, cents } = db.prepare("SELECT count(*) AS count, coalesce(sum(amount_cents), 0) AS cents FROM run_items WHERE status IN ('open', 'returned')").get();
+    return { count, cents };
+  }
+
+  // Ohne confirmation nur Vorschau. Der Code gilt nur für genau den gezeigten Stand.
+  function createRun({ year, collectionDate, confirmation }, actor) {
+    const day = date(collectionDate);
+    if (!day) throw new AppError('Das Einzugsdatum fehlt oder ist ungültig.');
+    if (day < today()) throw new AppError('Das Einzugsdatum liegt in der Vergangenheit.');
+    const period = integer(year ?? Number(day.slice(0, 4)), 2000, 2100);
+    if (period === null || Math.abs(period - Number(day.slice(0, 4))) > 1) throw new AppError('Das Beitragsjahr passt nicht zum Einzugsdatum.');
+    const charged = new Set(db.prepare('SELECT member_id FROM run_items WHERE year = ?').all(period).map((item) => item.member_id));
+    const active = allMembers().filter((row) => isActive(row, day) && !(row.entry_date > day) && row.annual_fee_cents > 0);
+    const due = active.filter((row) => !charged.has(row.id));
+    const sepa = due.filter((row) => row.payment_method === 's'); const other = due.filter((row) => row.payment_method !== 's');
+    const settings = getSettings();
+    const sum = (rows) => rows.reduce((total, row) => total + row.annual_fee_cents, 0);
+    const short = (row) => ({ memberNumber: row.member_number, name: `${row.first_name} ${row.last_name}`, amountCents: row.annual_fee_cents });
+    const missingClubSettings = sepa.length ? ['creditorId', 'iban', 'bic'].filter((key) => !settings[key]) : [];
+    const incomplete = sepa.filter((row) => !validIban(row.iban) || !row.mandate_reference || !row.mandate_signed_at);
+    const ready = due.length > 0 && !missingClubSettings.length && !incomplete.length;
+    const expected = createHash('sha256').update(JSON.stringify([period, day, settings, due.map((row) => [row.id, row.updated_at])])).digest('hex').slice(0, 10);
+    if (!confirmation) {
+      return {
+        created: false, year: period, collectionDate: day, sepa: { count: sepa.length, cents: sum(sepa) }, other: { count: other.length, cents: sum(other), members: other.map(short) },
+        alreadyCharged: active.length - due.length, leaving: due.filter((row) => row.exit_date).map((row) => ({ ...short(row), exitDate: row.exit_date })),
+        missingClubSettings, incompleteMembers: incomplete.map(short), ready, ...(ready ? { confirmation: expected } : {}),
+      };
+    }
+    if (!ready) throw new AppError('Der Beitragslauf ist nicht bereit. Bitte zuerst die Vorschau prüfen.', 409);
+    if (confirmation !== expected) throw new AppError('Der Bestand hat sich seit der Vorschau geändert. Bitte neu prüfen.', 409);
+    return change(actor, 'run.create', (write) => {
+      const now = new Date().toISOString(); const id = crypto.randomUUID();
+      const prefix = (settings.sepaMessagePrefix || 'GUT-WEB').replace(/[^A-Za-z0-9+?/:().,'-]/g, '-').slice(0, 20);
+      const run = write('run', id, { id, year: period, collection_date: day, source: 'app', message_id: sepa.length ? `${prefix}-${now.replace(/\D/g, '').slice(0, 14)}` : null, created_at: now, updated_at: now });
+      for (const row of due) {
+        const debit = row.payment_method === 's';
+        write('run_item', `${id}:${row.id}`, {
+          id: `${id}:${row.id}`, run_id: id, member_id: row.id, year: period, member_number: row.member_number, name: `${row.first_name} ${row.last_name}`,
+          contribution_type: row.contribution_type, amount_cents: row.annual_fee_cents, payment_method: row.payment_method || 'b', status: debit ? 'paid' : 'open', paid_at: debit ? day : null,
+          ...(debit ? { account_holder: row.account_holder, iban: iban(row.iban), bic: row.bic, mandate_reference: row.mandate_reference, mandate_signed_at: row.mandate_signed_at } : {}), updated_at: now,
+        });
+      }
+      return { result: { created: true, run: toRun(run) }, summary: `Beitragslauf ${period} angelegt: ${sepa.length} Lastschriften (${euro(sum(sepa))}), ${other.length} andere (${euro(sum(other))})` };
+    });
+  }
+
+  // Der erste Abruf wird protokolliert. Danach lässt sich der Lauf nicht mehr versehentlich
+  // rückgängig machen. Jeder weitere Abruf liefert dieselbe Datei mit derselben Nachrichten-ID.
+  function sepaFile(id, format, actor) {
+    const run = findRun(id);
+    if (!run.message_id) throw new AppError('Zu diesem Lauf gibt es keine SEPA-Datei.', 409);
+    const items = db.prepare("SELECT * FROM run_items WHERE run_id = ? AND payment_method = 's' ORDER BY member_number").all(id);
+    const output = createSepaXml({ run, items, settings: getSettings(), format });
+    if (!run.exported_at) change(actor, 'run.export', (write) => { write('run', id, { exported_at: new Date().toISOString() }); return { result: {}, summary: `SEPA-Datei zum Beitragslauf ${run.year} erstellt` }; });
+    return output;
+  }
+
+  function setPayments(id, references, { status, paidAt, note }, actor) {
+    const run = findRun(id);
+    if (!Object.hasOwn(paymentLabels, status)) throw new AppError(`status muss einer dieser Werte sein: ${Object.keys(paymentLabels).join(', ')}.`);
+    if (!Array.isArray(references) || !references.length) throw new AppError('Es ist kein Mitglied angegeben.');
+    if (paidAt && !date(paidAt)) throw new AppError('Das Zahlungsdatum ist ungültig.');
+    const items = references.map((reference) => {
+      const item = db.prepare('SELECT * FROM run_items WHERE run_id = ? AND (member_id = ? OR member_number = ?)').get(id, String(reference), String(reference));
+      if (!item) throw new AppError(`Mitglied ${reference} ist nicht in diesem Beitragslauf.`, 404);
+      if (status === 'returned' && item.payment_method !== 's') throw new AppError(`${item.name} zahlt nicht per Lastschrift.`);
+      return item;
+    });
+    return change(actor, 'run.payment', (write) => {
+      const changed = items.map((item) => write('run_item', item.id, { status, paid_at: status === 'paid' ? date(paidAt) || (item.status === 'paid' ? item.paid_at : today()) : null, ...(note === undefined ? {} : { note: text(note, 500) }) }));
+      const who = changed.length === 1 ? `${changed[0].name} (${changed[0].member_number})` : `${changed.length} Mitglieder`;
+      return { result: { items: changed.map(toItem) }, summary: `Beitrag ${run.year}, ${who}: ${paymentLabels[status]}` };
+    });
+  }
+
+  // Frühere Einzüge aus der SPG. Bereits übernommene Läufe bleiben, wie sie sind.
+  function importRuns(runs, actor) {
+    return change(actor, 'spg.import_runs', (write) => {
+      let imported = 0; let count = 0; const now = new Date().toISOString();
+      for (const run of runs) {
+        const id = `spg:${run.id}`; const day = date(run.date);
+        if (!day) throw new AppError('Ein Beitragslauf hat kein gültiges Datum.');
+        if (rowOf('run', id)) continue;
+        const year = Number(day.slice(0, 4));
+        write('run', id, { id, year, collection_date: day, source: 'spg', created_at: now, updated_at: now });
+        for (const item of run.items) {
+          const memberNumber = text(item.memberNumber, 20);
+          const member = db.prepare('SELECT id FROM members WHERE member_number = ?').get(memberNumber);
+          const memberId = member?.id || `spg:${memberNumber}`;
+          write('run_item', `${id}:${memberId}`, { id: `${id}:${memberId}`, run_id: id, member_id: memberId, year, member_number: memberNumber, name: text(item.name, 80) || memberNumber, contribution_type: text(item.contributionType, 70), amount_cents: item.amountCents, payment_method: item.paymentMethod, status: item.status, paid_at: item.paidAt || null, note: text(item.note, 500), updated_at: now });
+          count += 1;
+        }
+        imported += 1;
+      }
+      return { result: { imported, items: count }, summary: `SPG-Übernahme: ${imported} Beitragsläufe mit ${count} Beiträgen` };
+    });
   }
 
   // Bestand aus der alten SPG übernehmen. Lokal geänderte Mitglieder bleiben unberührt.
@@ -413,8 +534,8 @@ export function createStore(db) {
 
   return {
     listMembers: () => allMembers().filter((row) => !row.archived_at).map(toMember), listDeleted: () => allMembers().filter((row) => row.archived_at).map(toMember),
-    getMember: (reference) => { const row = findMember(reference); return { ...toMember(row), age: ageOn(row.birth_date), issues: issuesOf(row, typeMap()) }; },
+    getMember: (reference) => { const row = findMember(reference); return { ...toMember(row), age: ageOn(row.birth_date), issues: issuesOf(row, typeMap()), payments: db.prepare('SELECT * FROM run_items WHERE member_id = ? ORDER BY year DESC').all(row.id).map((item) => ({ runId: item.run_id, ...toItem(item) })) }; },
     createMember, updateMembers, setArchived, purgeMember, searchMembers, overview, listTypes, saveType, deleteType, getSettings, updateSettings,
-    listChanges, getChange, undoChange, sepaCandidates, previewSepa, importSpg,
+    listChanges, getChange, undoChange, listRuns, getRun, createRun, sepaFile, setPayments, importRuns, importSpg,
   };
 }

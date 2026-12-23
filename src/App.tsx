@@ -20,6 +20,11 @@ type MemberInput = {
 type Member = MemberInput & { id: string; memberNumber: string; spgSyncedAt?: string | null; updatedAt?: string };
 type ContributionType = { code: string; name: string; annualFeeCents: number; minAge: number | null; maxAge: number | null; activeMembers: number; membersWithDifferentFee: number; annualTotalCents: number };
 type Change = { id: number; at: string; actor: string; action: string; summary: string; undoes: number | null; undoneBy: number | null; undoable: boolean };
+type Sum = { count: number; cents: number };
+type Run = { id: string; year: number; collectionDate: string; source: string; exportedAt: string | null; total: Sum; sepa: Sum; other: Sum; paid: Sum; open: Sum; returned: Sum; waived: Sum; sepaFileAvailable: boolean };
+type RunItem = { memberId: string; memberNumber: string; name: string; amountCents: number; paymentMethod: string; status: string; note: string | null };
+type RunPreview = { year: number; sepa: Sum; other: Sum; alreadyCharged: number; leaving: { name: string }[]; incompleteMembers: { name: string }[]; missingClubSettings: string[]; ready: boolean; confirmation?: string };
+const paymentStatus: Record<string, string> = { open: 'Offen', paid: 'Bezahlt', returned: 'Rücklastschrift', waived: 'Erlassen' };
 type BridgeStatus = { connected: boolean; compatible: boolean; writeCompatible?: boolean; sqlServerMajor?: number; databaseVersion?: number; expectedSqlServerMajor?: number; expectedDatabaseVersion?: number; mandant?: string; reason?: string | null };
 type Settings = Record<string, string>;
 type SaveMember = (input: Partial<MemberInput>, id?: string, expectedUpdatedAt?: string) => Promise<Member>;
@@ -28,7 +33,7 @@ type MemberStatus = 'Aktiv' | 'Ausgetreten' | 'Prüfen';
 const ContributionTypes = createContext<ContributionType[]>([]);
 const viewTitles: Record<View, string> = {
   overview: 'Übersicht', members: 'Mitglieder', contributions: 'Beiträge',
-  sepa: 'SEPA-Läufe', spg: 'SPG-Sicherung', changes: 'Protokoll', settings: 'Einstellungen',
+  sepa: 'Beitragsläufe', spg: 'SPG-Sicherung', changes: 'Protokoll', settings: 'Einstellungen',
 };
 const pageSize = 25;
 
@@ -86,7 +91,7 @@ export default function App() {
         {view === 'overview' && <Overview members={members} setView={setView} />}
         {view === 'members' && <MembersView members={members} loading={loading} query={query} onSave={saveMember} onDelete={deleteMember} />}
         {view === 'contributions' && <ContributionsView onSaved={reload} />}
-        {view === 'sepa' && <SepaView members={members} settings={settings} />}
+        {view === 'sepa' && <RunsView onOpenSettings={() => setView('settings')} />}
         {view === 'spg' && <SpgView members={members} onImported={reload} />}
         {view === 'changes' && <ChangesView onChanged={reload} />}
         {view === 'settings' && <SettingsView settings={settings} onSaved={reloadSettings} />}
@@ -136,7 +141,7 @@ function Sidebar({ view, setView, members, clubName }: { view: View; setView: (v
       <span className="grid size-8 flex-none place-items-center rounded-full bg-[var(--red)] text-[11px] font-semibold text-white">GV</span>
       <div className="min-w-0 flex-1">
         <p className="truncate text-[12.5px] font-medium">Vereinsverwaltung</p>
-        <p className="mt-px truncate text-[11px] text-[var(--shell-faint)]">Lokal angemeldet</p>
+        <p className="mt-px truncate text-[11px] text-[var(--shell-faint)]">Im Heimnetz</p>
       </div>
       <span className="size-[7px] flex-none rounded-full bg-[var(--ok-dot)]" />
     </div>
@@ -199,7 +204,7 @@ function Overview({ members, setView }: { members: Member[]; setView: (view: Vie
         <h1 className="mt-2 text-[30px] font-semibold -tracking-[0.03em]">Vereinsbestand</h1>
         <p className="mt-1.5 text-[14px] text-[var(--muted-ink)]">{tasks.length ? `${tasks.length} Vorgänge warten auf deine Freigabe.` : 'Keine offenen Vorgänge — der Bestand läuft rund.'}</p>
       </div>
-      <button onClick={() => setView('sepa')} className="h-9 rounded-[9px] bg-[var(--shell)] px-3.5 text-[13px] font-medium text-white shadow-[var(--shadow-ink)] transition hover:bg-[var(--shell-hover)]">SEPA-Lauf starten</button>
+      <button onClick={() => setView('sepa')} className="h-9 rounded-[9px] bg-[var(--shell)] px-3.5 text-[13px] font-medium text-white shadow-[var(--shadow-ink)] transition hover:bg-[var(--shell-hover)]">Beitragslauf starten</button>
     </div>
 
     <div className="mt-[22px] grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] gap-3.5">
@@ -557,72 +562,107 @@ function ChangesView({ onChanged }: { onChanged: () => Promise<void> }) {
   </div>;
 }
 
-function SepaView({ members, settings }: { members: Member[]; settings: Settings }) {
-  const eligible = members.filter((member) => !member.exitDate && member.paymentMethod === 's' && member.annualFeeCents > 0);
-  const total = eligible.reduce((sum, member) => sum + member.annualFeeCents, 0);
-  const missingIban = eligible.filter((member) => !member.iban).length;
-  const missingMandate = eligible.filter((member) => !member.mandateSignedAt).length;
-  const references = new Set(eligible.map((member) => member.mandateReference).filter(Boolean));
-  const duplicates = eligible.filter((member) => member.mandateReference).length - references.size;
-  const [message, setMessage] = useState(''); const [error, setError] = useState('');
-  async function exportSepa(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setError('');
-    const response = await fetch('/api/export/sepa', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))) });
-    if (!response.ok) { const body = await response.json() as { error?: string }; return setError(body.error || 'Export fehlgeschlagen.'); }
-    download(await response.blob(), filename(response, 'SEPA.xml')); setMessage('SEPA-Datei wurde erzeugt.');
-  }
-  const checks = [
-    { label: `${eligible.length} Lastschrift-Mitglieder erfasst`, ok: eligible.length > 0, state: eligible.length ? 'geprüft' : 'leer' },
-    { label: 'IBAN hinterlegt', ok: missingIban === 0, state: missingIban ? `${missingIban} offen` : 'geprüft' },
-    { label: 'Mandatsdatum hinterlegt', ok: missingMandate === 0, state: missingMandate ? `${missingMandate} offen` : 'geprüft' },
-    { label: 'Mandatsreferenzen eindeutig', ok: duplicates <= 0, state: duplicates > 0 ? `${duplicates} doppelt` : 'geprüft' },
-  ];
-  const steps = [['01', 'Bestand prüfen'], ['02', 'Datum & Format'], ['03', 'XML erzeugen']];
+function RunsView({ onOpenSettings }: { onOpenSettings: () => void }) {
+  const [runs, setRuns] = useState<Run[]>([]); const [loaded, setLoaded] = useState(false);
+  const [selected, setSelected] = useState<string | null>(null); const [items, setItems] = useState<RunItem[]>([]);
+  const [filter, setFilter] = useState<'all' | 'due'>('all'); const [find, setFind] = useState('');
+  const [plan, setPlan] = useState({ year: String(new Date().getFullYear()), collectionDate: '' });
+  const [preview, setPreview] = useState<RunPreview | null>(null);
+  const [busy, setBusy] = useState(false); const [message, setMessage] = useState(''); const [error, setError] = useState('');
+  const run = runs.find((entry) => entry.id === selected);
+  const load = useCallback(async (open?: string) => {
+    const data = await request<{ runs: Run[] }>('GET', '/api/runs');
+    setRuns(data.runs); setLoaded(true); setSelected((current) => open || current || data.runs[0]?.id || null);
+  }, []);
+  const fail = (reason: unknown) => { setMessage(''); setError(reason instanceof Error ? reason.message : 'Das hat nicht geklappt.'); };
+  useEffect(() => { load().catch(fail); }, [load]);
+  useEffect(() => {
+    if (!selected) return;
+    let current = true;
+    request<{ items: RunItem[] }>('GET', `/api/runs/${encodeURIComponent(selected)}`).then((data) => { if (current) setItems(data.items); }).catch(fail);
+    return () => { current = false; };
+  }, [selected]);
+  async function act(work: () => Promise<void>) { setBusy(true); setError(''); try { await work(); } catch (reason) { fail(reason); } finally { setBusy(false); } }
+  const planBody = () => ({ year: Number(plan.year), collectionDate: plan.collectionDate });
+  const check = (event: FormEvent) => { event.preventDefault(); void act(async () => { setMessage(''); setPreview(await request<RunPreview>('POST', '/api/runs', planBody())); }); };
+  const create = () => act(async () => {
+    const result = await request<{ run: Run }>('POST', '/api/runs', { ...planBody(), confirmation: preview?.confirmation });
+    setPreview(null); await load(result.run.id); setFilter('all'); setMessage('Beitragslauf angelegt. Lade jetzt die SEPA-Datei herunter und reiche sie bei der Bank ein.');
+  });
+  const change = (patch: Partial<typeof plan>) => { setPlan({ ...plan, ...patch }); setPreview(null); };
+  const file = (format: string) => act(async () => {
+    const response = await fetch(`/api/runs/${encodeURIComponent(selected!)}/sepa`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ format }) });
+    if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error);
+    download(await response.blob(), filename(response, 'SEPA.xml')); await load(); setMessage('SEPA-Datei heruntergeladen.');
+  });
+  const setStatus = (item: RunItem, status: string) => act(async () => {
+    const data = await request<{ items: RunItem[] }>('POST', `/api/runs/${encodeURIComponent(selected!)}/payments`, { members: [item.memberId], status });
+    setItems((current) => current.map((entry) => entry.memberId === item.memberId ? data.items[0] : entry)); await load(); setMessage(`${item.name}: ${paymentStatus[status]}`);
+  });
+  const shown = items.filter((item) => (filter === 'all' || ['open', 'returned'].includes(item.status)) && `${item.name} ${item.memberNumber}`.toLowerCase().includes(find.toLowerCase()));
+  const dark = 'mt-1.5 h-9 w-full rounded-[9px] border-0 bg-white/10 px-[11px] text-[13.5px] text-[var(--shell-fg)] outline-none [color-scheme:dark] focus-visible:shadow-[0_0_0_3px_rgba(255,255,255,.25)]';
+  const small = 'h-8 rounded-[8px] bg-white px-3 text-[12.5px] shadow-[var(--shadow-hair)] transition hover:bg-[var(--shell)] hover:text-white disabled:opacity-50';
   return <div className="animate-fade-up">
-    <h1 className="text-[24px] font-semibold -tracking-[0.025em]">SEPA-Lastschrift</h1>
-    <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Lauf vorbereiten — drei Schritte bis zur XML-Datei.</p>
+    <h1 className="text-[24px] font-semibold -tracking-[0.025em]">Beitragsläufe</h1>
+    <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Jahresbeiträge einziehen und Zahlungen verfolgen. Jedes Mitglied wird pro Jahr nur einmal erfasst.</p>
     {(message || error) && <Notice error={error}>{error || message}</Notice>}
-    <div className="mt-5 grid grid-cols-[repeat(auto-fit,minmax(320px,1fr))] gap-4">
-      <section className="rounded-[14px] bg-white p-[18px] shadow-[var(--shadow-card)]">
-        <div className="flex flex-wrap gap-2.5">
-          {steps.map(([num, label], index) => <div key={num} className="min-w-[88px] flex-1 rounded-[11px] px-3 py-[11px]" style={{ background: index === 0 ? 'var(--shell)' : 'var(--surface)', boxShadow: `0 0 0 1px ${index === 0 ? 'var(--shell)' : 'var(--line)'}` }}>
-            <span className="font-mono text-[10.5px]" style={{ color: index === 0 ? 'var(--shell-muted)' : 'var(--faint-ink)' }}>{num}</span>
-            <p className="mt-1.5 text-[12.5px]" style={{ color: index === 0 ? '#fff' : 'var(--ink)', fontWeight: index === 0 ? 600 : 500 }}>{label}</p>
-          </div>)}
-        </div>
-        <h2 className="mt-5 text-[14.5px] font-semibold">Prüfstatus</h2>
-        <div className="mt-3 flex flex-col gap-2">
-          {checks.map((check) => <div key={check.label} className="flex items-center justify-between gap-3 rounded-[10px] bg-[var(--surface)] px-3 py-2.5 shadow-[0_0_0_1px_var(--line-soft)]">
-            <span className="text-[13px]">{check.label}</span>
-            <span className="whitespace-nowrap rounded-full px-[9px] py-[3px] text-[11.5px] font-medium" style={{ background: check.ok ? 'var(--ok-bg)' : 'var(--red-soft)', color: check.ok ? 'var(--ok-fg)' : 'var(--red-dark)' }}>{check.state}</span>
-          </div>)}
-          {[['pain.008.001.08 verfügbar', 'bereit'], ['Legacy pain.008.001.02 verfügbar', 'bereit']].map(([label, state]) =>
-            <div key={label} className="flex items-center justify-between gap-3 rounded-[10px] bg-[var(--surface)] px-3 py-2.5 shadow-[0_0_0_1px_var(--line-soft)]">
-              <span className="text-[13px]">{label}</span>
-              <span className="whitespace-nowrap rounded-full bg-[var(--info-bg)] px-[9px] py-[3px] text-[11.5px] font-medium text-[var(--info-fg)]">{state}</span>
-            </div>)}
-        </div>
-      </section>
-      <form onSubmit={exportSepa} className="rounded-[14px] bg-[var(--shell)] p-5 text-[var(--shell-fg)] shadow-[0_14px_40px_rgba(23,21,15,.28)]">
-        <p className="text-[11.5px] uppercase tracking-[0.14em] text-[var(--shell-muted)]">Nächster Lauf</p>
-        <p className="mt-3.5 text-[38px] font-semibold leading-none -tracking-[0.03em] tabular-nums">{amount(total)}</p>
-        <p className="mt-[5px] text-[12.5px] text-[var(--shell-muted)]">EUR aus {eligible.length} Mandaten</p>
-        <div className="mt-[18px] flex flex-col gap-3">
-          <div>
-            <label htmlFor="collectionDate" className="block text-[11px] uppercase tracking-[0.1em] text-[var(--shell-muted)]">Einzugsdatum</label>
-            <input id="collectionDate" name="collectionDate" type="date" required className="mt-1.5 h-9 w-full rounded-[9px] border-0 bg-white/10 px-[11px] text-[13.5px] text-[var(--shell-fg)] outline-none [color-scheme:dark]" />
+    <div className="mt-5 grid items-start gap-4 xl:grid-cols-[320px_minmax(0,1fr)]">
+      <div className="flex flex-col gap-4">
+        <form onSubmit={check} className="rounded-[14px] bg-[var(--shell)] p-5 text-[var(--shell-fg)] shadow-[0_14px_40px_rgba(23,21,15,.28)]">
+          <p className="text-[11.5px] uppercase tracking-[0.14em] text-[var(--shell-muted)]">Neuer Lauf</p>
+          <div className="mt-3.5 grid grid-cols-[96px_1fr] gap-3">
+            <label className="text-[12px] text-[var(--shell-muted)]">Jahr<input type="number" required min={2000} max={2100} value={plan.year} onChange={(event) => change({ year: event.target.value })} className={dark} /></label>
+            <label className="text-[12px] text-[var(--shell-muted)]">Einzugsdatum<input type="date" required value={plan.collectionDate} onChange={(event) => change({ collectionDate: event.target.value })} className={dark} /></label>
           </div>
+          {!preview && <button disabled={busy} className="mt-4 h-10 w-full rounded-[10px] bg-white/15 text-[13.5px] font-semibold transition hover:bg-white/25 disabled:opacity-50">Vorschau anzeigen</button>}
+          {preview && <div className="mt-4 text-[13px]" aria-live="polite">
+            <p className="text-[30px] font-semibold leading-none -tracking-[0.03em] tabular-nums">{euro(preview.sepa.cents + preview.other.cents)}</p>
+            <dl className="mt-3 grid grid-cols-[1fr_auto] gap-y-1.5 text-[var(--shell-muted)]">
+              <dt>Lastschriften ({preview.sepa.count})</dt><dd className="tabular-nums">{euro(preview.sepa.cents)}</dd>
+              <dt>Bar oder Rechnung ({preview.other.count})</dt><dd className="tabular-nums">{euro(preview.other.cents)}</dd>
+              <dt>{preview.year} schon erfasst</dt><dd className="tabular-nums">{preview.alreadyCharged}</dd>
+            </dl>
+            {preview.sepa.count + preview.other.count === 0 && <p className="mt-3">Für {preview.year} sind schon alle Beiträge erfasst.</p>}
+            {preview.leaving.length > 0 && <p className="mt-3">Austritt geplant, wird noch eingezogen: {preview.leaving.map((entry) => entry.name).join(', ')}</p>}
+            {preview.incompleteMembers.length > 0 && <p className="mt-3">IBAN oder Mandat fehlt: {preview.incompleteMembers.map((entry) => entry.name).join(', ')}</p>}
+            {preview.missingClubSettings.length > 0 && <p className="mt-3">Bankdaten des Vereins fehlen. <button type="button" onClick={onOpenSettings} className="underline">Einstellungen öffnen</button></p>}
+            {preview.ready && <button type="button" onClick={create} disabled={busy} className="mt-4 h-10 w-full rounded-[10px] bg-[var(--red)] text-[13.5px] font-semibold text-white transition hover:bg-[var(--red-bright)] disabled:opacity-50">Beitragslauf {preview.year} anlegen</button>}
+          </div>}
+        </form>
+        <div className="overflow-hidden rounded-[14px] bg-white shadow-[var(--shadow-card)]">
+          {loaded && !runs.length && <p className="px-5 py-10 text-center text-[13.5px] text-[var(--muted-ink)]">Noch keine Beitragsläufe.</p>}
+          {runs.map((entry) => <button key={entry.id} aria-pressed={entry.id === selected} onClick={() => setSelected(entry.id)} className="flex w-full items-center justify-between gap-3 border-t border-[var(--line-softer)] px-4 py-3 text-left transition first:border-t-0 hover:bg-[var(--surface)] aria-pressed:bg-[var(--line-dim)]">
+            <span><span className="block text-[14px] font-semibold">{entry.year}</span><span className="text-[12px] text-[var(--muted-ink)]">{dateDe(entry.collectionDate)} · {entry.total.count} Beiträge</span></span>
+            <span className="text-right"><span className="block text-[13.5px] tabular-nums">{euro(entry.total.cents)}</span>{entry.open.count + entry.returned.count > 0 && <span className="text-[12px] text-[var(--red-dark)]">{entry.open.count + entry.returned.count} offen</span>}</span>
+          </button>)}
+        </div>
+      </div>
+      {run && <section className="min-w-0 rounded-[14px] bg-white shadow-[var(--shadow-card)]">
+        <div className="flex flex-wrap items-start justify-between gap-3 p-[18px]">
           <div>
-            <label htmlFor="format" className="block text-[11px] uppercase tracking-[0.1em] text-[var(--shell-muted)]">XML-Format</label>
-            <select id="format" name="format" defaultValue="pain.008.001.08" className="mt-1.5 h-9 w-full rounded-[9px] border-0 bg-white/10 px-[9px] text-[13.5px] text-[var(--shell-fg)] outline-none">
-              <option className="text-[var(--ink)]" value="pain.008.001.08">Aktuell · pain.008.001.08</option>
-              <option className="text-[var(--ink)]" value="pain.008.001.02">SPG-Legacy · pain.008.001.02</option>
+            <h2 className="text-[17px] font-semibold">Beitrag {run.year}</h2>
+            <p className="mt-1 text-[12.5px] text-[var(--muted-ink)]">{run.sepa.count} Lastschriften ({euro(run.sepa.cents)}), {run.other.count} andere ({euro(run.other.cents)}){run.source === 'spg' && ' · aus SPG übernommen'}</p>
+          </div>
+          {run.sepaFileAvailable && <div className="flex flex-wrap gap-2">
+            <button disabled={busy} onClick={() => file('pain.008.001.08')} className="h-8 rounded-[8px] bg-[var(--red)] px-3 text-[12.5px] font-medium text-white transition hover:bg-[var(--red-bright)] disabled:opacity-50">{run.exportedAt ? 'SEPA-Datei erneut laden' : 'SEPA-Datei laden'}</button>
+            <button disabled={busy} onClick={() => file('pain.008.001.02')} className={small}>Altes Format</button>
+          </div>}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line-soft)] px-[18px] py-3">
+          {([['all', `Alle (${run.total.count})`], ['due', `Offen (${run.open.count + run.returned.count})`]] as const).map(([key, text]) => <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)} className="h-8 rounded-[8px] px-3 text-[12.5px] shadow-[var(--shadow-hair)] aria-pressed:bg-[var(--shell)] aria-pressed:text-white">{text}</button>)}
+          <input aria-label="Im Beitragslauf suchen" placeholder="Name oder Nummer" value={find} onChange={(event) => setFind(event.target.value)} className="h-8 min-w-[150px] flex-1 rounded-[8px] bg-[var(--surface)] px-3 text-[13px] shadow-[var(--shadow-hair)] outline-none" />
+        </div>
+        <div className="max-h-[620px] overflow-y-auto">
+          {!shown.length && <p className="border-t border-[var(--line-soft)] px-5 py-12 text-center text-[13.5px] text-[var(--muted-ink)]">{filter === 'due' && !find ? 'Alles bezahlt.' : 'Keine Treffer.'}</p>}
+          {shown.map((item) => <div key={item.memberId} className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-[var(--line-softer)] px-[18px] py-2.5">
+            <div className="min-w-[160px] flex-1"><p className="text-[13.5px] font-medium">{item.name}</p><p className="text-[12px] text-[var(--muted-ink)]">{item.memberNumber} · {({ s: 'Lastschrift', b: 'Bar', r: 'Rechnung' } as Record<string, string>)[item.paymentMethod] || 'Andere'}{item.note && ` · ${item.note}`}</p></div>
+            <span className="text-[13.5px] tabular-nums">{euro(item.amountCents)}</span>
+            <select aria-label={`Zahlung von ${item.name}`} disabled={busy} value={item.status} onChange={(event) => setStatus(item, event.target.value)} className="h-8 rounded-[8px] px-2 text-[12.5px] shadow-[var(--shadow-hair)]" style={{ background: item.status === 'paid' ? 'var(--ok-bg)' : ['open', 'returned'].includes(item.status) ? 'var(--red-soft)' : 'var(--surface)' }}>
+              {Object.entries(paymentStatus).filter(([key]) => key !== 'returned' || item.paymentMethod === 's').map(([key, text]) => <option key={key} value={key}>{text}</option>)}
             </select>
-          </div>
+          </div>)}
         </div>
-        <button type="submit" disabled={!eligible.length} className="mt-[18px] h-10 w-full rounded-[10px] bg-[var(--red)] text-[13.5px] font-semibold text-white shadow-[0_6px_18px_rgba(200,16,46,.4)] transition hover:bg-[var(--red-bright)] disabled:opacity-50">SEPA-XML erzeugen</button>
-        {settings.iban && <p className="mt-3 font-mono text-[11px] text-[var(--shell-muted)]">{settings.iban}</p>}
-      </form>
+      </section>}
     </div>
   </div>;
 }

@@ -71,3 +71,17 @@ Ein regelmäßiges NAS-Backup muss den gesamten Ordner `./data` sichern, nicht n
 `verein.sqlite`: aktuelle Daten können noch in `verein.sqlite-wal` liegen. Für eine
 konsistente Dateikopie den Container vorher stoppen oder eine Datei aus
 `data/backups/` verwenden.
+
+## Zugriff im Heimnetz
+
+- `APP_BIND` in `.env` auf die Heimnetz-Adresse des NAS setzen.
+- Sind `ADMIN_USER` und `ADMIN_PASSWORD` leer, braucht die App keine Anmeldung. Dann kann jedes
+  Gerät im Heimnetz alle Daten lesen und ändern. Den Port nie ins Internet freigeben.
+- Aufrufe über öffentliche Domains und Änderungen von fremden Webseiten weist die App immer ab.
+- `/mcp` verlangt unabhängig davon das `AGENT_TOKEN`.
+
+## Stand aus einer SPG-Sicherung übernehmen
+
+`node server/import-spg.mjs < auszug.json` übernimmt Mitglieder, Vereinsdaten und frühere
+Beitragsläufe. In der App geänderte Mitglieder bleiben unberührt, mehrfaches Ausführen ist
+unschädlich. Den Auszug nie in dieses Repo legen.

@@ -4,8 +4,8 @@ import { extname, join, normalize, resolve } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { openDatabase } from './db.mjs';
 import { handleMcp } from './mcp.mjs';
-import { createStore, toMember } from './store.mjs';
-import { AppError, date, iban, validIban } from './values.mjs';
+import { createStore } from './store.mjs';
+import { AppError } from './values.mjs';
 
 process.umask(0o077);
 const port = Number(process.env.PORT || 3000);
@@ -21,10 +21,11 @@ const server = createServer(async (request, response) => {
     const path = url.pathname; const method = request.method;
     if (path === '/api/health') return json(response, 200, { ok: true });
     if (path === '/mcp') return await mcp(request, response);
+    if (!localHost(request.headers.host)) return json(response, 403, { error: 'Diese Adresse ist nicht freigegeben.' });
     if (!authorized(request)) return unauthorized(response);
     if (!path.startsWith('/api/')) return staticFile(path, response);
-    // Der Browser schickt das gespeicherte Passwort auch bei Aufrufen fremder Seiten mit.
-    if (method !== 'GET' && !['same-origin', 'none', undefined].includes(request.headers['sec-fetch-site'])) return json(response, 403, { error: 'Aufruf von fremder Seite abgelehnt.' });
+    // Fremde Webseiten dürfen über den Browser im Heimnetz nichts ändern. Sec-Fetch-Site fehlt bei http, Origin nicht.
+    if (method !== 'GET' && foreignOrigin(request)) return json(response, 403, { error: 'Aufruf von fremder Seite abgelehnt.' });
 
     const [, , resource, id, action] = path.split('/').map(decodeURIComponent);
     const route = `${method} ${resource}${id ? '/:id' : ''}${action ? `/${action}` : ''}`;
@@ -46,11 +47,19 @@ const server = createServer(async (request, response) => {
       case 'GET changes': return json(response, 200, store.listChanges({ beforeId: Number(url.searchParams.get('beforeId')) || undefined }));
       case 'GET changes/:id': return json(response, 200, store.getChange(Number(id)));
       case 'POST changes/:id/undo': return json(response, 200, store.undoChange(Number(id), 'app'));
+      case 'GET runs': return json(response, 200, store.listRuns());
+      case 'POST runs': return json(response, 200, store.createRun(await bodyJson(request), 'app'));
+      case 'GET runs/:id': return json(response, 200, store.getRun(id));
+      case 'POST runs/:id/payments': { const { members, ...input } = await bodyJson(request); return json(response, 200, store.setPayments(id, members, input, 'app')); }
+      case 'POST runs/:id/sepa': {
+        const { xml, messageId } = store.sepaFile(id, (await bodyJson(request)).format, 'app');
+        response.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8', 'Content-Disposition': `attachment; filename="${messageId}.xml"`, 'Content-Length': Buffer.byteLength(xml) });
+        return response.end(xml);
+      }
       case 'GET settings': return json(response, 200, { settings: store.getSettings() });
       case 'PUT settings': return json(response, 200, store.updateSettings(await bodyJson(request), 'app'));
       default:
     }
-    if (method === 'POST' && path === '/api/export/sepa') return await exportSepa(request, response);
     if (method === 'GET' && path === '/api/spg/status') return await spgStatus(response);
     if (method === 'POST' && path === '/api/spg/import') return await importSpgMembers(response);
     if (method === 'POST' && path === '/api/export/spg-backup') return await exportSpgBackup(response);
@@ -76,22 +85,6 @@ async function mcp(request, response) {
   const reply = handleMcp(store, await bodyJson(request));
   if (!reply) { response.writeHead(202); return response.end(); }
   return json(response, 200, reply);
-}
-
-async function exportSepa(request, response) {
-  const body = await bodyJson(request);
-  const collectionDate = date(body.collectionDate);
-  const format = body.format === 'pain.008.001.02' ? body.format : 'pain.008.001.08';
-  if (!collectionDate) return json(response, 400, { error: 'Einzugsdatum fehlt oder ist ungültig.' });
-  const { sepaMessagePrefix: prefix, ...settings } = store.getSettings();
-  const members = store.sepaCandidates().map(toMember);
-  try {
-    const output = createSepaXml({ members, settings: { ...settings, prefix }, collectionDate, format });
-    response.writeHead(200, { 'Content-Type': 'application/xml; charset=utf-8', 'Content-Disposition': `attachment; filename="${output.messageId}.xml"`, 'Content-Length': Buffer.byteLength(output.xml) });
-    response.end(output.xml);
-  } catch (error) {
-    return json(response, 400, { error: error instanceof Error ? error.message : 'SEPA-Export fehlgeschlagen.' });
-  }
 }
 
 async function bridgeStatus() {
@@ -164,24 +157,6 @@ async function exportSpgBackup(response) {
   response.end(buffer);
 }
 
-function createSepaXml({ members, settings, collectionDate, format }) {
-  if (!members.length) throw new Error('Keine beitragsbereiten SEPA-Mitglieder gefunden.');
-  if (!validIban(settings.iban)) throw new Error('Die Vereins-IBAN ist ungültig.');
-  if (!settings.creditorId || !settings.bic) throw new Error('Gläubiger-ID oder Vereins-BIC fehlt.');
-  const invalid = members.find((m) => !validIban(m.iban) || !m.mandateReference || !m.mandateSignedAt);
-  if (invalid) throw new Error(`SEPA-Angaben bei ${invalid.memberNumber} sind unvollständig oder ungültig.`);
-  const now = new Date();
-  const messageId = `${safe(settings.prefix)}-${timestampCompact(now)}`.slice(0, 35);
-  const total = members.reduce((sum, m) => sum + m.annualFeeCents, 0);
-  const bicTag = format.endsWith('.08') ? 'BICFI' : 'BIC';
-  const transactions = members.map((m, index) => `<DrctDbtTxInf><PmtId><EndToEndId>${xml(`${m.memberNumber}-${collectionDate.replaceAll('-', '')}-${index + 1}`.slice(0, 35))}</EndToEndId></PmtId><InstdAmt Ccy="EUR">${money(m.annualFeeCents)}</InstdAmt><DrctDbtTx><MndtRltdInf><MndtId>${xml(m.mandateReference)}</MndtId><DtOfSgntr>${xml(m.mandateSignedAt)}</DtOfSgntr></MndtRltdInf></DrctDbtTx><DbtrAgt><FinInstnId>${m.bic ? `<${bicTag}>${xml(m.bic)}</${bicTag}>` : '<Othr><Id>NOTPROVIDED</Id></Othr>'}</FinInstnId></DbtrAgt><Dbtr><Nm>${xml(m.accountHolder || `${m.firstName} ${m.lastName}`)}</Nm></Dbtr><DbtrAcct><Id><IBAN>${xml(iban(m.iban))}</IBAN></Id></DbtrAcct><RmtInf><Ustrd>${xml(`Mitgliedsbeitrag ${m.memberNumber}`)}</Ustrd></RmtInf></DrctDbtTxInf>`).join('');
-  const content = `<?xml version="1.0" encoding="UTF-8"?><Document xmlns="urn:iso:std:iso:20022:tech:xsd:${format}"><CstmrDrctDbtInitn><GrpHdr><MsgId>${xml(messageId)}</MsgId><CreDtTm>${now.toISOString()}</CreDtTm><NbOfTxs>${members.length}</NbOfTxs><CtrlSum>${money(total)}</CtrlSum><InitgPty><Nm>${xml(settings.clubName)}</Nm></InitgPty></GrpHdr><PmtInf><PmtInfId>${xml(messageId)}</PmtInfId><PmtMtd>DD</PmtMtd><BtchBookg>true</BtchBookg><NbOfTxs>${members.length}</NbOfTxs><CtrlSum>${money(total)}</CtrlSum><PmtTpInf><SvcLvl><Cd>SEPA</Cd></SvcLvl><LclInstrm><Cd>CORE</Cd></LclInstrm><SeqTp>RCUR</SeqTp></PmtTpInf><ReqdColltnDt>${collectionDate}</ReqdColltnDt><Cdtr><Nm>${xml(settings.clubName)}</Nm></Cdtr><CdtrAcct><Id><IBAN>${xml(iban(settings.iban))}</IBAN></Id></CdtrAcct><CdtrAgt><FinInstnId><${bicTag}>${xml(settings.bic)}</${bicTag}></FinInstnId></CdtrAgt><ChrgBr>SLEV</ChrgBr><CdtrSchmeId><Id><PrvtId><Othr><Id>${xml(settings.creditorId)}</Id><SchmeNm><Prtry>SEPA</Prtry></SchmeNm></Othr></PrvtId></Id></CdtrSchmeId>${transactions}</PmtInf></CstmrDrctDbtInitn></Document>`;
-  return { xml: content, messageId };
-}
-
-function xml(value) { return String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;'); }
-function money(cents) { return (cents / 100).toFixed(2); }
-function safe(value) { return String(value || 'GUT-WEB').replace(/[^A-Za-z0-9+?/:().,'-]/g, '-').slice(0, 20); }
 function timestampCompact(dateValue = new Date()) { return dateValue.toISOString().replace(/[-:.TZ]/g, '').slice(0, 14); }
 
 async function bodyJson(request) {
@@ -197,6 +172,16 @@ function authorized(request) {
   if (scheme !== 'Basic' || !token) return false;
   const provided = Buffer.from(token, 'base64').toString('utf8');
   return safeEqual(provided, `${expectedUser}:${expectedPassword}`);
+}
+// Ohne Anmeldung schützt das vor DNS-Rebinding: Öffentliche Domains zeigen nie auf diese App.
+function localHost(host = '') {
+  const name = host.toLowerCase().replace(/:\d+$/, '');
+  return /^\d+\.\d+\.\d+\.\d+$/.test(name) || /^\[[0-9a-f:.]+\]$/.test(name) || /^[a-z0-9-]+$/.test(name) || /\.(local|lan|home|internal|localhost|fritz\.box|home\.arpa)$/.test(name);
+}
+function foreignOrigin(request) {
+  const { origin, host } = request.headers;
+  if (origin) { try { return new URL(origin).host !== host; } catch { return true; } }
+  return !['same-origin', 'none', undefined].includes(request.headers['sec-fetch-site']);
 }
 function safeEqual(a, b) { const left = Buffer.from(a); const right = Buffer.from(b); return left.length === right.length && timingSafeEqual(left, right); }
 function unauthorized(response) { response.writeHead(401, { 'WWW-Authenticate': 'Basic realm="GUT Vereinsverwaltung", charset="UTF-8"' }); response.end('Anmeldung erforderlich'); }

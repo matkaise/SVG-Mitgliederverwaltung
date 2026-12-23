@@ -73,6 +73,33 @@ const migrations = [
   );
   CREATE INDEX change_rows_change ON change_rows(change_id);
   CREATE INDEX change_rows_entity ON change_rows(entity, entity_id);`,
+  // Ein Mitglied zahlt je Beitragsjahr höchstens einmal: UNIQUE (member_id, year).
+  // member_id ohne Fremdschlüssel, weil Buchungen ein endgültig gelöschtes Mitglied überdauern.
+  `CREATE TABLE contribution_runs (
+    id TEXT PRIMARY KEY,
+    year INTEGER NOT NULL,
+    collection_date TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'app',
+    message_id TEXT UNIQUE,
+    exported_at TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE run_items (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES contribution_runs(id),
+    member_id TEXT NOT NULL,
+    year INTEGER NOT NULL,
+    member_number TEXT NOT NULL, name TEXT NOT NULL,
+    contribution_type TEXT,
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    payment_method TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('open', 'paid', 'returned', 'waived')),
+    paid_at TEXT, note TEXT,
+    account_holder TEXT, iban TEXT, bic TEXT, mandate_reference TEXT, mandate_signed_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (member_id, year)
+  );
+  CREATE INDEX run_items_run ON run_items(run_id);`,
 ];
 
 export function openDatabase(dataDir) {
