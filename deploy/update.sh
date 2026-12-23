@@ -37,7 +37,7 @@ revision=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.i
 
 step=Datensicherung
 # Mit dem neuen Image sichern: Es kennt das Skript in jedem Fall, die alte Version evtl. nicht.
-"${compose[@]}" run --rm --no-deps --pull never -T "$service" node --no-warnings server/backup.mjs
+"${compose[@]}" run --rm --no-deps -T "$service" node --no-warnings server/backup.mjs
 
 step=Start
 up=("${compose[@]}" up -d --no-build --pull never --wait --wait-timeout 120 "$service")
