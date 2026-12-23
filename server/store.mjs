@@ -1,6 +1,7 @@
 // Gesamte Fachlogik. Die Weboberfläche und die Agenten benutzen dieselben Funktionen,
 // jede Änderung läuft durch change() und landet damit im Protokoll.
 import { createHash } from 'node:crypto';
+import { anniversaries, checkText, defaultMilestones, honorText, letterPage, renderLetter, statistics } from './reports.mjs';
 import { createSepaXml } from './sepa.mjs';
 import { AppError, ageOn, date, iban, integer, safeJson, text, today, validIban } from './values.mjs';
 
@@ -37,10 +38,10 @@ const labels = {
   phonePrivate: 'Telefon privat', phoneMobile: 'Mobil', phoneBusiness: 'Telefon dienstlich', email: 'E-Mail', website: 'Homepage', entryDate: 'Eintritt', exitDate: 'Austritt', exitReason: 'Austrittsgrund',
   department: 'Abteilung', departmentEntryDate: 'Abteilungseintritt', contributionType: 'Beitragsart', paymentFrequency: 'Zahlweise', paymentMethod: 'Zahlart', accountHolder: 'Kontoinhaber', iban: 'IBAN', bic: 'BIC',
   mandateReference: 'Mandatsreferenz', mandateSignedAt: 'Mandatsdatum', sepaSequence: 'SEPA-Sequenz', functionName: 'Funktion', honors: 'Ehrungen', alternateAddress: 'Postanschrift', customFields: 'Zusatzfelder', notes: 'Notizen',
-  privacyConsentAt: 'DSGVO-Zustimmung', imageConsent: 'Bildfreigabe', emailConsent: 'E-Mail-Freigabe', annualFeeCents: 'Jahresbeitrag', clubName: 'Vereinsname', creditorId: 'Gläubiger-ID', sepaMessagePrefix: 'Nachrichtenkürzel',
+  privacyConsentAt: 'DSGVO-Zustimmung', imageConsent: 'Bildfreigabe', emailConsent: 'E-Mail-Freigabe', annualFeeCents: 'Jahresbeitrag', clubName: 'Vereinsname', creditorId: 'Gläubiger-ID', sepaMessagePrefix: 'Nachrichtenkürzel', senderAddress: 'Absenderadresse', letterSignature: 'Grußformel',
 };
-const settingFields = [['clubName', 'club_name', 70], ['creditorId', 'creditor_id', 35], ['iban', 'iban', 34], ['bic', 'bic', 11], ['sepaMessagePrefix', 'sepa_message_prefix', 20]];
-const entities = { member: ['members', 'id'], contribution_type: ['contribution_types', 'code'], settings: ['club_settings', 'id'], run: ['contribution_runs', 'id'], run_item: ['run_items', 'id'] };
+const settingFields = [['clubName', 'club_name', 70], ['creditorId', 'creditor_id', 35], ['iban', 'iban', 34], ['bic', 'bic', 11], ['sepaMessagePrefix', 'sepa_message_prefix', 20], ['senderAddress', 'sender_address', 120], ['letterSignature', 'letter_signature', 400]];
+const entities = { member: ['members', 'id'], contribution_type: ['contribution_types', 'code'], settings: ['club_settings', 'id'], run: ['contribution_runs', 'id'], run_item: ['run_items', 'id'], letter_template: ['letter_templates', 'id'], letter: ['letters', 'id'] };
 const paymentLabels = { open: 'offen', paid: 'bezahlt', returned: 'Rücklastschrift', waived: 'erlassen' };
 export const paymentStates = Object.keys(paymentLabels);
 export const issueNames = ['no_email', 'no_birth_date', 'no_entry_date', 'no_address', 'no_house_number', 'no_contribution_type', 'sepa_incomplete', 'age_mismatch', 'fee_differs'];
@@ -172,8 +173,10 @@ export function createStore(db) {
       if (!type) throw new AppError(`Die Beitragsart „${complete.contributionType}“ gibt es nicht.`);
       complete.annualFeeCents ??= type.annual_fee_cents;
       const now = new Date().toISOString();
-      const id = crypto.randomUUID();
-      const row = write('member', id, { id, ...emptyDefaults, ...memberChanges(complete), member_number: nextMemberNumber(), created_at: now, updated_at: now });
+      const id = crypto.randomUUID(); const memberNumber = nextMemberNumber();
+      // Im Verein ist die Mitgliedsnummer zugleich die Mandatsreferenz.
+      complete.mandateReference ??= memberNumber;
+      const row = write('member', id, { id, ...emptyDefaults, ...memberChanges(complete), member_number: memberNumber, created_at: now, updated_at: now });
       return { result: { member: toMember(row) }, summary: `${label(row)} angelegt` };
     });
   }
@@ -187,6 +190,8 @@ export function createStore(db) {
         if (before.archived_at) throw new AppError(`${label(before)} ist gelöscht. Zuerst wiederherstellen.`, 409);
         if (expectedUpdatedAt && before.updated_at !== expectedUpdatedAt) throw new AppError('Das Mitglied wurde inzwischen geändert. Bitte neu laden und erneut bearbeiten.', 409);
         const values = memberChanges(patch, before);
+        // Bestehende Referenzen bleiben: Sie gehören zum unterschriebenen Mandat. Nur leere werden ergänzt.
+        if (['payment_method', 'iban', 'mandate_reference', 'mandate_signed_at'].some((column) => column in values) && !('mandate_reference' in values ? values.mandate_reference : before.mandate_reference)) values.mandate_reference = before.member_number;
         const changed = Object.keys(values).filter((column) => !same(before[column], values[column]));
         if (changed.length) { values.spg_synced_at = null; changed.forEach((column) => touched.add(column)); }
         members.push(toMember(write('member', before.id, values)));
@@ -423,7 +428,8 @@ export function createStore(db) {
   function createRun({ year, collectionDate, confirmation }, actor) {
     const day = date(collectionDate);
     if (!day) throw new AppError('Das Einzugsdatum fehlt oder ist ungültig.');
-    if (day < today()) throw new AppError('Das Einzugsdatum liegt in der Vergangenheit.');
+    if (day <= today()) throw new AppError('Das Einzugsdatum muss in der Zukunft liegen.');
+    if ([0, 6].includes(new Date(`${day}T12:00:00Z`).getUTCDay())) throw new AppError('Das Einzugsdatum fällt auf ein Wochenende. Bitte einen Bankarbeitstag wählen.');
     const period = integer(year ?? Number(day.slice(0, 4)), 2000, 2100);
     if (period === null || Math.abs(period - Number(day.slice(0, 4))) > 1) throw new AppError('Das Beitragsjahr passt nicht zum Einzugsdatum.');
     const charged = new Set(db.prepare('SELECT member_id FROM run_items WHERE year = ?').all(period).map((item) => item.member_id));
@@ -464,11 +470,11 @@ export function createStore(db) {
 
   // Der erste Abruf wird protokolliert. Danach lässt sich der Lauf nicht mehr versehentlich
   // rückgängig machen. Jeder weitere Abruf liefert dieselbe Datei mit derselben Nachrichten-ID.
-  function sepaFile(id, format, actor) {
+  function sepaFile(id, actor) {
     const run = findRun(id);
     if (!run.message_id) throw new AppError('Zu diesem Lauf gibt es keine SEPA-Datei.', 409);
     const items = db.prepare("SELECT * FROM run_items WHERE run_id = ? AND payment_method = 's' ORDER BY member_number").all(id);
-    const output = createSepaXml({ run, items, settings: getSettings(), format });
+    const output = createSepaXml({ run, items, settings: getSettings() });
     if (!run.exported_at) change(actor, 'run.export', (write) => { write('run', id, { exported_at: new Date().toISOString() }); return { result: {}, summary: `SEPA-Datei zum Beitragslauf ${run.year} erstellt` }; });
     return output;
   }
@@ -489,6 +495,81 @@ export function createStore(db) {
       const who = changed.length === 1 ? `${changed[0].name} (${changed[0].member_number})` : `${changed.length} Mitglieder`;
       return { result: { items: changed.map(toItem) }, summary: `Beitrag ${run.year}, ${who}: ${paymentLabels[status]}` };
     });
+  }
+
+  // --- Auswertungen, Ehrungen, Briefe ---
+  function getStatistics(day = today()) { if (!date(day)) throw new AppError('Der Stichtag ist ungültig.'); return statistics(allMembers(), day); }
+  function getAnniversaries(year, milestones = defaultMilestones) {
+    const period = integer(year ?? Number(today().slice(0, 4)), 1900, 2200);
+    if (period === null) throw new AppError('Das Jahr ist ungültig.');
+    return anniversaries(allMembers(), period, milestones);
+  }
+  function recordHonor(reference, years, year, actor) {
+    const row = findMember(reference); const line = `${honorText(years)} (${year})`;
+    if (integer(years, 1, 100) === null || integer(year, 1900, 2200) === null) throw new AppError('Jahre oder Jahr sind ungültig.');
+    if ((row.honors || '').includes(honorText(years))) throw new AppError('Diese Ehrung ist bereits eingetragen.', 409);
+    const { members, changeId } = updateMembers([reference], { honors: [row.honors, line].filter(Boolean).join('\n') }, actor, { action: 'member.honor', verb: 'geehrt' });
+    return { member: members[0], changeId };
+  }
+
+  const toTemplate = (row) => ({ id: row.id, name: row.name, subject: row.subject, body: row.body });
+  const listTemplates = () => ({ templates: db.prepare('SELECT * FROM letter_templates ORDER BY name').all().map(toTemplate) });
+  function letterText(input) {
+    const subject = text(input.subject, 201); const body = text(input.body, 10_001);
+    if (!subject || subject.length > 200) throw new AppError('Der Betreff fehlt oder ist zu lang.');
+    if (!body || body.length > 10_000) throw new AppError('Der Text fehlt oder ist zu lang.');
+    checkText(subject, body);
+    return { subject, body };
+  }
+  function saveTemplate({ id, ...input }, actor) {
+    const before = id ? rowOf('letter_template', id) : null;
+    if (id && !before) throw new AppError('Vorlage nicht gefunden.', 404);
+    const merged = { ...before, ...input }; const name = text(merged.name, 81);
+    if (!name || name.length > 80) throw new AppError('Der Name der Vorlage fehlt oder ist zu lang.');
+    return change(actor, 'letter_template.save', (write) => {
+      const key = id || crypto.randomUUID();
+      const row = write('letter_template', key, { ...(before ? {} : { id: key, updated_at: new Date().toISOString() }), name, ...letterText(merged) });
+      return { result: { template: toTemplate(row) }, summary: `Briefvorlage „${name}“ ${before ? 'geändert' : 'angelegt'}` };
+    });
+  }
+  function deleteTemplate(id, actor) {
+    const row = rowOf('letter_template', id);
+    if (!row) throw new AppError('Vorlage nicht gefunden.', 404);
+    return change(actor, 'letter_template.delete', (write) => { write('letter_template', id, null); return { result: { ok: true }, summary: `Briefvorlage „${row.name}“ gelöscht` }; });
+  }
+  const letterMembers = (row) => JSON.parse(row.member_ids).map((id) => rowOf('member', id)).filter(Boolean);
+  const toLetter = (row) => ({ id: row.id, title: row.title, letterDate: row.letter_date, subject: row.subject, recipients: letterMembers(row).length, createdAt: row.created_at, printPath: `/api/letters/${row.id}/print` });
+  const listLetters = () => ({ letters: db.prepare('SELECT * FROM letters ORDER BY created_at DESC LIMIT 100').all().map(toLetter) });
+  function renderLetters(row) {
+    const settings = getSettings();
+    const open = db.prepare("SELECT coalesce(sum(amount_cents), 0) AS cents FROM run_items WHERE member_id = ? AND status IN ('open', 'returned')");
+    return letterMembers(row).map((member) => renderLetter(row, member, settings, open.get(member.id).cents));
+  }
+  function createLetters({ templateId, members: references, letterDate = today(), title, ...input }, actor) {
+    const template = templateId ? rowOf('letter_template', templateId) : null;
+    if (templateId && !template) throw new AppError('Vorlage nicht gefunden.', 404);
+    if (!Array.isArray(references) || !references.length || references.length > 500) throw new AppError('Bitte 1 bis 500 Empfänger angeben.');
+    if (!date(letterDate)) throw new AppError('Das Briefdatum ist ungültig.');
+    const members = [...new Map(references.map((reference) => { const row = findMember(String(reference)); return [row.id, row]; })).values()];
+    const deleted = members.find((row) => row.archived_at);
+    if (deleted) throw new AppError(`${label(deleted)} ist gelöscht.`, 409);
+    const content = letterText({ subject: input.subject ?? template?.subject, body: input.body ?? template?.body });
+    return change(actor, 'letter.create', (write) => {
+      const now = new Date().toISOString(); const id = crypto.randomUUID(); const heading = text(title, 100) || template?.name || content.subject.slice(0, 100);
+      const row = write('letter', id, { id, title: heading, ...content, letter_date: letterDate, member_ids: JSON.stringify(members.map((member) => member.id)), created_at: now, updated_at: now });
+      const rendered = renderLetters(row);
+      return { result: { letter: toLetter(row), example: rendered[0], withoutAddress: rendered.filter((entry) => !entry.addressComplete).map(({ memberNumber, name }) => ({ memberNumber, name })) }, summary: `Briefe „${heading}“ für ${members.length} ${members.length === 1 ? 'Mitglied' : 'Mitglieder'} erstellt` };
+    });
+  }
+  function deleteLetter(id, actor) {
+    const row = rowOf('letter', id);
+    if (!row) throw new AppError('Briefe nicht gefunden.', 404);
+    return change(actor, 'letter.delete', (write) => { write('letter', id, null); return { result: { ok: true }, summary: `Briefe „${row.title}“ gelöscht` }; });
+  }
+  function printLetters(id) {
+    const row = rowOf('letter', id);
+    if (!row) throw new AppError('Briefe nicht gefunden.', 404);
+    return letterPage(renderLetters(row), row, getSettings());
   }
 
   // Frühere Einzüge aus der SPG. Bereits übernommene Läufe bleiben, wie sie sind.
@@ -537,5 +618,6 @@ export function createStore(db) {
     getMember: (reference) => { const row = findMember(reference); return { ...toMember(row), age: ageOn(row.birth_date), issues: issuesOf(row, typeMap()), payments: db.prepare('SELECT * FROM run_items WHERE member_id = ? ORDER BY year DESC').all(row.id).map((item) => ({ runId: item.run_id, ...toItem(item) })) }; },
     createMember, updateMembers, setArchived, purgeMember, searchMembers, overview, listTypes, saveType, deleteType, getSettings, updateSettings,
     listChanges, getChange, undoChange, listRuns, getRun, createRun, sepaFile, setPayments, importRuns, importSpg,
+    getStatistics, getAnniversaries, recordHonor, listTemplates, saveTemplate, deleteTemplate, listLetters, createLetters, deleteLetter, printLetters,
   };
 }

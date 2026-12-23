@@ -6,7 +6,7 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 
-type View = 'overview' | 'members' | 'contributions' | 'sepa' | 'spg' | 'changes' | 'settings';
+type View = 'overview' | 'members' | 'contributions' | 'sepa' | 'letters' | 'reports' | 'changes' | 'settings';
 type MemberInput = {
   memberNumber?: string; salutation?: string; title?: string; firstName: string; lastName: string;
   gender?: string; birthDate?: string; street?: string; postalCode?: string; city?: string; country?: string;
@@ -17,7 +17,7 @@ type MemberInput = {
   sepaSequence?: string; functionName?: string; honors?: string; alternateAddress?: string; customFields?: string | Record<string, string>;
   notes?: string; privacyConsentAt?: string; imageConsent?: boolean; emailConsent?: boolean;
 };
-type Member = MemberInput & { id: string; memberNumber: string; spgSyncedAt?: string | null; updatedAt?: string };
+type Member = MemberInput & { id: string; memberNumber: string; updatedAt?: string };
 type ContributionType = { code: string; name: string; annualFeeCents: number; minAge: number | null; maxAge: number | null; activeMembers: number; membersWithDifferentFee: number; annualTotalCents: number };
 type Change = { id: number; at: string; actor: string; action: string; summary: string; undoes: number | null; undoneBy: number | null; undoable: boolean };
 type Sum = { count: number; cents: number };
@@ -25,7 +25,13 @@ type Run = { id: string; year: number; collectionDate: string; source: string; e
 type RunItem = { memberId: string; memberNumber: string; name: string; amountCents: number; paymentMethod: string; status: string; note: string | null };
 type RunPreview = { year: number; sepa: Sum; other: Sum; alreadyCharged: number; leaving: { name: string }[]; incompleteMembers: { name: string }[]; missingClubSettings: string[]; ready: boolean; confirmation?: string };
 const paymentStatus: Record<string, string> = { open: 'Offen', paid: 'Bezahlt', returned: 'Rücklastschrift', waived: 'Erlassen' };
-type BridgeStatus = { connected: boolean; compatible: boolean; writeCompatible?: boolean; sqlServerMajor?: number; databaseVersion?: number; expectedSqlServerMajor?: number; expectedDatabaseVersion?: number; mandant?: string; reason?: string | null };
+type Gender = { total: number; m: number; w: number; d: number; unknown: number };
+type Statistics = { date: string; members: Gender; averageAge: number | null; ageGroups: (Gender & { from: number | null; to: number | null })[]; contributionTypes: (Gender & { name: string })[]; development: { year: number; members: number; joined: number; left: number }[] };
+type Occasion = { id: string; memberNumber: string; name: string; date: string };
+type Anniversaries = { year: number; membership: (Occasion & { years: number; honored: boolean })[]; birthdays: (Occasion & { age: number })[] };
+type Template = { id: string; name: string; subject: string; body: string };
+type Letter = { id: string; title: string; letterDate: string; subject: string; recipients: number; printPath: string };
+type LetterDraft = { templateId?: string; members: string[]; letterDate?: string };
 type Settings = Record<string, string>;
 type SaveMember = (input: Partial<MemberInput>, id?: string, expectedUpdatedAt?: string) => Promise<Member>;
 type MemberStatus = 'Aktiv' | 'Ausgetreten' | 'Prüfen';
@@ -33,7 +39,7 @@ type MemberStatus = 'Aktiv' | 'Ausgetreten' | 'Prüfen';
 const ContributionTypes = createContext<ContributionType[]>([]);
 const viewTitles: Record<View, string> = {
   overview: 'Übersicht', members: 'Mitglieder', contributions: 'Beiträge',
-  sepa: 'Beitragsläufe', spg: 'SPG-Sicherung', changes: 'Protokoll', settings: 'Einstellungen',
+  sepa: 'Beitragsläufe', letters: 'Briefe', reports: 'Auswertungen', changes: 'Protokoll', settings: 'Einstellungen',
 };
 const pageSize = 25;
 
@@ -46,6 +52,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [draft, setDraft] = useState<LetterDraft>({ members: [] });
   const reload = useCallback(async () => {
     try {
       const [bestand, arten] = await Promise.all([
@@ -92,7 +99,8 @@ export default function App() {
         {view === 'members' && <MembersView members={members} loading={loading} query={query} onSave={saveMember} onDelete={deleteMember} />}
         {view === 'contributions' && <ContributionsView onSaved={reload} />}
         {view === 'sepa' && <RunsView onOpenSettings={() => setView('settings')} />}
-        {view === 'spg' && <SpgView members={members} onImported={reload} />}
+        {view === 'letters' && <LettersView members={members} draft={draft} />}
+        {view === 'reports' && <ReportsView onLetters={(next) => { setDraft(next); setView('letters'); }} onChanged={reload} />}
         {view === 'changes' && <ChangesView onChanged={reload} />}
         {view === 'settings' && <SettingsView settings={settings} onSaved={reloadSettings} />}
       </div>
@@ -106,7 +114,7 @@ function Sidebar({ view, setView, members, clubName }: { view: View; setView: (v
   const share = active.length ? Math.round((withMandate / active.length) * 100) : 0;
   const items: Array<[View, string]> = [
     ['overview', ''], ['members', String(members.length)], ['contributions', ''],
-    ['sepa', String(active.filter(usesSepa).length)], ['spg', String(members.filter((member) => !member.spgSyncedAt).length)], ['changes', ''], ['settings', ''],
+    ['sepa', String(active.filter(usesSepa).length)], ['letters', ''], ['reports', ''], ['changes', ''], ['settings', ''],
   ];
   return <aside className="sticky top-0 hidden h-screen flex-col bg-[var(--shell)] px-3.5 pb-3.5 pt-[18px] text-[var(--shell-fg)] lg:flex">
     <div className="flex items-center gap-[11px] px-2 pb-[18px] pt-1">
@@ -178,7 +186,6 @@ function MobileNav({ view, setView }: { view: View; setView: (view: View) => voi
 
 function Overview({ members, setView }: { members: Member[]; setView: (view: View) => void }) {
   const active = members.filter((member) => !hasLeft(member));
-  const pending = members.filter((member) => !member.spgSyncedAt).length;
   const mandates = active.filter(usesSepa);
   const target = active.reduce((sum, member) => sum + member.annualFeeCents, 0);
   const history = yearHistory(members);
@@ -186,7 +193,6 @@ function Overview({ members, setView }: { members: Member[]; setView: (view: Vie
   const missingMandateDate = active.filter((member) => member.paymentMethod === 's' && !member.mandateSignedAt).length;
   const leaving = members.filter((member) => member.exitDate && new Date(member.exitDate) >= new Date()).length;
   const tasks = [
-    pending > 0 && { tag: pad(pending), chipBg: 'var(--red-soft)', chipFg: 'var(--red)', title: `${pending} Datensätze warten auf SPG`, detail: 'Rückschreiben bleibt bis zum bestandenen Roundtrip-Test gesperrt.', action: 'Prüfen', go: () => setView('spg') },
     missingMandateDate > 0 && { tag: pad(missingMandateDate), chipBg: 'var(--warn-bg)', chipFg: 'var(--warn-fg)', title: `${missingMandateDate} Mandate ohne Unterschriftsdatum`, detail: 'Ohne Datum bricht der Lastschriftlauf ab.', action: 'Öffnen', go: () => setView('members') },
     leaving > 0 && { tag: pad(leaving), chipBg: 'var(--info-bg)', chipFg: 'var(--info-fg)', title: `${leaving} Austritte vorgemerkt`, detail: 'Das Beitragssoll sinkt dadurch im Folgejahr.', action: 'Ansehen', go: () => setView('members') },
   ].filter(Boolean) as Array<{ tag: string; chipBg: string; chipFg: string; title: string; detail: string; action: string; go: () => void }>;
@@ -195,7 +201,6 @@ function Overview({ members, setView }: { members: Member[]; setView: (view: Vie
     { label: 'Mitglieder', value: String(members.length), delta: `${active.length} aktiv`, ok: true, spark: spark(counts, 'var(--shell)') },
     { label: 'SEPA-Mandate', value: String(mandates.length), delta: active.length - mandates.length ? `${active.length - mandates.length} ohne` : 'vollständig', ok: mandates.length === active.length, spark: spark(counts, 'var(--shell)') },
     { label: 'Jahressoll', value: amount(target), delta: 'EUR aktiv', ok: true, spark: spark(history.map((point) => point.target || 1), 'var(--shell)') },
-    { label: 'SPG offen', value: String(pending), delta: pending ? 'Handlung nötig' : 'alles übertragen', ok: pending === 0, spark: spark(counts, 'var(--red)') },
   ];
   return <div className="animate-fade-up">
     <div className="flex flex-wrap items-end justify-between gap-5">
@@ -250,7 +255,7 @@ function Overview({ members, setView }: { members: Member[]; setView: (view: Vie
               <p className="mt-0.5 text-pretty text-[12px] text-[var(--muted-ink)]">{task.detail}</p>
             </div>
             <button onClick={task.go} className="whitespace-nowrap rounded-[7px] bg-white px-[9px] py-[5px] text-[11.5px] font-medium shadow-[var(--shadow-hair)] transition hover:bg-[var(--shell)] hover:text-white">{task.action}</button>
-          </div>) : <p className="rounded-[11px] bg-[var(--surface)] px-3 py-4 text-[12.5px] text-[var(--muted-ink)] shadow-[0_0_0_1px_var(--line-soft)]">Nichts zu tun — alle Mandate, Austritte und SPG-Übertragungen sind aktuell.</p>}
+          </div>) : <p className="rounded-[11px] bg-[var(--surface)] px-3 py-4 text-[12.5px] text-[var(--muted-ink)] shadow-[0_0_0_1px_var(--line-soft)]">Nichts zu tun — alle Mandate und Austritte sind aktuell.</p>}
         </div>
       </section>
     </div>
@@ -288,12 +293,11 @@ function MembersView({ members, loading, query, onSave, onDelete }: { members: M
   const current = Math.min(page, pages);
   const visible = filtered.slice((current - 1) * pageSize, current * pageSize);
   const withMandate = members.filter(usesSepa).length;
-  const pending = members.filter((member) => !member.spgSyncedAt).length;
   return <div className="animate-fade-up">
     <div className="flex flex-wrap items-end justify-between gap-4">
       <div>
         <h1 className="text-[24px] font-semibold -tracking-[0.025em]">Mitglieder</h1>
-        <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">{members.length} Datensätze · {withMandate} mit SEPA-Mandat · {pending} warten auf SPG</p>
+        <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">{members.length} Datensätze · {withMandate} mit SEPA-Mandat</p>
       </div>
       <div className="flex gap-1.5 rounded-[10px] bg-white p-[3px] shadow-[0_1px_2px_rgba(23,21,15,.06),var(--shadow-hair)]">
         {(['Alle', 'Aktiv', 'SEPA'] as const).map((chip) => <button key={chip} onClick={() => setFilter(chip)}
@@ -309,7 +313,7 @@ function MembersView({ members, loading, query, onSave, onDelete }: { members: M
       </div>
       {!loading && !filtered.length ? <div className="px-6 py-20 text-center">
         <h2 className="text-xl font-semibold">{members.length ? 'Keine Treffer' : 'Noch keine Mitglieder angelegt'}</h2>
-        <p className="mx-auto mt-2 max-w-md text-pretty text-[13.5px] text-[var(--muted-ink)]">{members.length ? 'Passe Suche oder Filter an.' : 'Lege den ersten Datensatz an oder lies den SPG-Bestand über die Windows-Brücke ein.'}</p>
+        <p className="mx-auto mt-2 max-w-md text-pretty text-[13.5px] text-[var(--muted-ink)]">{members.length ? 'Passe Suche oder Filter an.' : 'Lege den ersten Datensatz an.'}</p>
       </div> : <>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[610px] table-fixed border-collapse">
@@ -403,7 +407,7 @@ function MemberDialog({ member, onSave, onDelete, trigger, onNew }: { member?: M
           <div className="min-h-0 flex-1 overflow-y-auto px-[22px] pb-7 pt-5">
             <EditorTab value="base"><Field label="Mitgliedsnummer" name="memberNumber" defaultValue={member?.memberNumber} /><Field label="Anrede" name="salutation" defaultValue={member?.salutation} /><Field label="Titel" name="title" defaultValue={member?.title} /><Field label="Vorname" name="firstName" defaultValue={member?.firstName} required /><Field label="Nachname" name="lastName" defaultValue={member?.lastName} required /><SelectField label="Geschlecht" name="gender" defaultValue={member ? member.gender || '' : ''} options={[['', 'Nicht angegeben'], ['m', 'Männlich'], ['w', 'Weiblich'], ['d', 'Divers']]} /><Field label="Geburtsdatum" name="birthDate" type="date" defaultValue={member?.birthDate} /><Field label="Eintritt" name="entryDate" type="date" defaultValue={member?.entryDate} required /><Field label="Austritt" name="exitDate" type="date" defaultValue={member?.exitDate} /><Field label="Austrittsgrund" name="exitReason" defaultValue={member?.exitReason} /><Field label="Straße" name="street" defaultValue={member?.street} wide /><Field label="PLZ" name="postalCode" defaultValue={member?.postalCode} /><Field label="Ort" name="city" defaultValue={member?.city} /><Field label="Land" name="country" defaultValue={member ? member.country || '' : 'DE'} /></EditorTab>
             <EditorTab value="contact"><Field label="E-Mail" name="email" type="email" defaultValue={member?.email} wide /><Field label="Telefon privat" name="phonePrivate" defaultValue={member?.phonePrivate} /><Field label="Mobil" name="phoneMobile" defaultValue={member?.phoneMobile} /><Field label="Telefon dienstlich" name="phoneBusiness" defaultValue={member?.phoneBusiness} /><Field label="Homepage" name="website" type="url" defaultValue={member?.website} wide /></EditorTab>
-            <EditorTab value="bank"><SelectField label="Zahlart" name="paymentMethod" defaultValue={member ? member.paymentMethod || '' : 's'} options={[['s', 'SEPA-Lastschrift'], ['r', 'Rechnung'], ['b', 'Bar'], ['l', 'Lastschrift (Altbestand)']]} /><Field label="Kontoinhaber" name="accountHolder" defaultValue={member?.accountHolder} /><Field label="IBAN" name="iban" defaultValue={member?.iban} wide /><Field label="BIC" name="bic" defaultValue={member?.bic} /><Field label="Mandatsreferenz" name="mandateReference" defaultValue={member?.mandateReference} /><Field label="Mandat vom" name="mandateSignedAt" type="date" defaultValue={member?.mandateSignedAt} /><SelectField label="Sequenz" name="sepaSequence" defaultValue={member ? member.sepaSequence || '' : 'RCUR'} options={[['RCUR', 'Wiederkehrend (RCUR)'], ['FRST', 'Erstmalig (FRST)'], ['OOFF', 'Einmalig (OOFF)'], ['FNAL', 'Letztmalig (FNAL)']]} /></EditorTab>
+            <EditorTab value="bank"><SelectField label="Zahlart" name="paymentMethod" defaultValue={member ? member.paymentMethod || '' : 's'} options={[['s', 'SEPA-Lastschrift'], ['r', 'Rechnung'], ['b', 'Bar'], ['l', 'Lastschrift (Altbestand)']]} /><Field label="Kontoinhaber" name="accountHolder" defaultValue={member?.accountHolder} /><Field label="IBAN" name="iban" defaultValue={member?.iban} wide /><Field label="BIC" name="bic" defaultValue={member?.bic} /><Field label="Mandatsreferenz" placeholder="Wird die Mitgliedsnummer" name="mandateReference" defaultValue={member?.mandateReference} /><Field label="Mandat vom" name="mandateSignedAt" type="date" defaultValue={member?.mandateSignedAt} /><SelectField label="Sequenz" name="sepaSequence" defaultValue={member ? member.sepaSequence || '' : 'RCUR'} options={[['RCUR', 'Wiederkehrend (RCUR)'], ['FRST', 'Erstmalig (FRST)'], ['OOFF', 'Einmalig (OOFF)'], ['FNAL', 'Letztmalig (FNAL)']]} /></EditorTab>
             <EditorTab value="fees"><Field label="Abteilung" name="department" defaultValue={member ? member.department || '' : 'Fussball'} /><Field label="Abteilungseintritt" name="departmentEntryDate" type="date" defaultValue={member?.departmentEntryDate} /><FeeFields member={member} /><SelectField label="Zahlweise" name="paymentFrequency" defaultValue={member ? member.paymentFrequency || '' : 'j'} options={[['m', 'Monatlich'], ['v', 'Vierteljährlich'], ['h', 'Halbjährlich'], ['j', 'Jährlich'], ['s', 'Sonderzahlweise']]} /></EditorTab>
             <EditorTab value="roles"><Field label="Funktion" name="functionName" defaultValue={member?.functionName} wide /><Area label="Ehrungen" name="honors" defaultValue={member?.honors} placeholder="Ehrung, Datum und Bemerkung" /></EditorTab>
             <EditorTab value="postal"><Area label="Abweichende Postanschrift" name="alternateAddress" defaultValue={member?.alternateAddress} placeholder="Anrede, Name, Zusatz, Straße, PLZ, Ort, Land" /></EditorTab>
@@ -412,7 +416,7 @@ function MemberDialog({ member, onSave, onDelete, trigger, onNew }: { member?: M
           </div>
         </Tabs>
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-soft)] bg-[var(--surface)] px-[22px] py-3">
-          <span className="text-[11.5px] text-[var(--muted-ink)]">{member?.spgSyncedAt ? `Zuletzt nach SPG geschrieben ${dateDe(member.spgSyncedAt.slice(0, 10))}` : 'Noch nicht nach SPG geschrieben'}</span>
+          <span className="text-[11.5px] text-[var(--muted-ink)]">{member?.updatedAt && `Zuletzt geändert ${dateDe(member.updatedAt.slice(0, 10))}`}</span>
           <div className="flex gap-2">
             {member && onDelete && <button type="button" onClick={remove} disabled={saving} className="h-[34px] rounded-[9px] px-3.5 text-[13px] text-[var(--red-dark)] transition hover:bg-[var(--red-soft)]">Löschen</button>}
             <button type="button" onClick={() => setOpen(false)} className="h-[34px] rounded-[9px] bg-white px-3.5 text-[13px] shadow-[var(--shadow-hair)] transition hover:bg-[var(--line-softer)]">Abbrechen</button>
@@ -590,8 +594,8 @@ function RunsView({ onOpenSettings }: { onOpenSettings: () => void }) {
     setPreview(null); await load(result.run.id); setFilter('all'); setMessage('Beitragslauf angelegt. Lade jetzt die SEPA-Datei herunter und reiche sie bei der Bank ein.');
   });
   const change = (patch: Partial<typeof plan>) => { setPlan({ ...plan, ...patch }); setPreview(null); };
-  const file = (format: string) => act(async () => {
-    const response = await fetch(`/api/runs/${encodeURIComponent(selected!)}/sepa`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ format }) });
+  const file = () => act(async () => {
+    const response = await fetch(`/api/runs/${encodeURIComponent(selected!)}/sepa`, { method: 'POST' });
     if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error);
     download(await response.blob(), filename(response, 'SEPA.xml')); await load(); setMessage('SEPA-Datei heruntergeladen.');
   });
@@ -601,7 +605,6 @@ function RunsView({ onOpenSettings }: { onOpenSettings: () => void }) {
   });
   const shown = items.filter((item) => (filter === 'all' || ['open', 'returned'].includes(item.status)) && `${item.name} ${item.memberNumber}`.toLowerCase().includes(find.toLowerCase()));
   const dark = 'mt-1.5 h-9 w-full rounded-[9px] border-0 bg-white/10 px-[11px] text-[13.5px] text-[var(--shell-fg)] outline-none [color-scheme:dark] focus-visible:shadow-[0_0_0_3px_rgba(255,255,255,.25)]';
-  const small = 'h-8 rounded-[8px] bg-white px-3 text-[12.5px] shadow-[var(--shadow-hair)] transition hover:bg-[var(--shell)] hover:text-white disabled:opacity-50';
   return <div className="animate-fade-up">
     <h1 className="text-[24px] font-semibold -tracking-[0.025em]">Beitragsläufe</h1>
     <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Jahresbeiträge einziehen und Zahlungen verfolgen. Jedes Mitglied wird pro Jahr nur einmal erfasst.</p>
@@ -644,8 +647,7 @@ function RunsView({ onOpenSettings }: { onOpenSettings: () => void }) {
             <p className="mt-1 text-[12.5px] text-[var(--muted-ink)]">{run.sepa.count} Lastschriften ({euro(run.sepa.cents)}), {run.other.count} andere ({euro(run.other.cents)}){run.source === 'spg' && ' · aus SPG übernommen'}</p>
           </div>
           {run.sepaFileAvailable && <div className="flex flex-wrap gap-2">
-            <button disabled={busy} onClick={() => file('pain.008.001.08')} className="h-8 rounded-[8px] bg-[var(--red)] px-3 text-[12.5px] font-medium text-white transition hover:bg-[var(--red-bright)] disabled:opacity-50">{run.exportedAt ? 'SEPA-Datei erneut laden' : 'SEPA-Datei laden'}</button>
-            <button disabled={busy} onClick={() => file('pain.008.001.02')} className={small}>Altes Format</button>
+            <button disabled={busy} onClick={() => file()} className="h-8 rounded-[8px] bg-[var(--red)] px-3 text-[12.5px] font-medium text-white transition hover:bg-[var(--red-bright)] disabled:opacity-50">{run.exportedAt ? 'SEPA-Datei erneut laden' : 'SEPA-Datei laden'}</button>
           </div>}
         </div>
         <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line-soft)] px-[18px] py-3">
@@ -667,77 +669,139 @@ function RunsView({ onOpenSettings }: { onOpenSettings: () => void }) {
   </div>;
 }
 
-function SpgView({ members, onImported }: { members: Member[]; onImported: () => Promise<void> }) {
-  const [status, setStatus] = useState<BridgeStatus | null>(null); const [loading, setLoading] = useState(false); const [error, setError] = useState(''); const [message, setMessage] = useState('');
-  const check = useCallback(async () => {
-    setLoading(true); setError('');
-    try { const response = await fetch('/api/spg/status'); setStatus(await response.json() as BridgeStatus); }
-    catch { setStatus({ connected: false, compatible: false, reason: 'Status konnte nicht gelesen werden.' }); }
-    finally { setLoading(false); }
+const cardClass = 'min-w-0 rounded-[14px] bg-white p-[18px] shadow-[var(--shadow-card)]';
+const smallButton = 'h-8 rounded-[8px] bg-white px-3 text-[12.5px] shadow-[var(--shadow-hair)] transition hover:bg-[var(--shell)] hover:text-white disabled:opacity-50';
+const redButton = 'h-9 rounded-[9px] bg-[var(--red)] px-4 text-[13px] font-medium text-white transition hover:bg-[var(--red-dark)] disabled:opacity-50';
+const inputClass = 'mt-1.5 h-9 w-full rounded-[9px] bg-[var(--surface)] px-[11px] text-[13.5px] shadow-[var(--shadow-hair)] outline-none focus-visible:shadow-[0_0_0_3px_rgba(200,16,46,.18)]';
+
+function LettersView({ members, draft }: { members: Member[]; draft: LetterDraft }) {
+  const [templates, setTemplates] = useState<Template[]>([]); const [letters, setLetters] = useState<Letter[]>([]);
+  const [templateId, setTemplateId] = useState(''); const [subject, setSubject] = useState(''); const [body, setBody] = useState('');
+  const [letterDate, setLetterDate] = useState(draft.letterDate || new Date().toLocaleDateString('sv-SE'));
+  const [chosen, setChosen] = useState<Set<string>>(() => new Set(draft.members)); const [find, setFind] = useState('');
+  const [busy, setBusy] = useState(false); const [message, setMessage] = useState(''); const [error, setError] = useState('');
+  const [ready, setReady] = useState<Letter | null>(null);
+  const fail = (reason: unknown) => { setMessage(''); setError(reason instanceof Error ? reason.message : 'Das hat nicht geklappt.'); };
+  const load = useCallback(async () => {
+    const [a, b] = await Promise.all([request<{ templates: Template[] }>('GET', '/api/letter-templates'), request<{ letters: Letter[] }>('GET', '/api/letters')]);
+    setTemplates(a.templates); setLetters(b.letters);
+    return a.templates;
   }, []);
-  useEffect(() => { void check(); }, [check]);
-  async function importMembers() {
-    setLoading(true); setError(''); setMessage('');
-    try {
-      const response = await fetch('/api/spg/import', { method: 'POST' });
-      const body = await response.json() as { error?: string; imported?: number; updated?: number; skipped?: number };
-      if (!response.ok) throw new Error(body.error || 'Import fehlgeschlagen.');
-      await onImported();
-      setMessage(`${body.imported || 0} Mitglieder neu eingelesen, ${body.updated || 0} aktualisiert, ${body.skipped || 0} lokale Änderungen übersprungen.`);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Import fehlgeschlagen.'); }
-    finally { setLoading(false); }
-  }
-  async function exportBackup() {
-    setLoading(true); setError('');
-    try {
-      const response = await fetch('/api/export/spg-backup', { method: 'POST' });
-      if (!response.ok) { const body = await response.json() as { error?: string }; throw new Error(body.error || 'Sicherung fehlgeschlagen.'); }
-      download(await response.blob(), filename(response, 'GUT_SPG_Sicherung.zip'));
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Sicherung fehlgeschlagen.'); }
-    finally { setLoading(false); }
-  }
-  const pending = members.filter((member) => !member.spgSyncedAt).length;
-  const canExport = Boolean(status?.compatible && (pending === 0 || status.writeCompatible));
-  const lines = [
-    { label: 'Brücke erreichbar', ok: Boolean(status?.connected), state: status?.connected ? 'ja' : 'nein' },
-    { label: `SQL Server (erwartet ${status?.expectedSqlServerMajor ?? '–'})`, ok: Boolean(status?.sqlServerMajor && status.sqlServerMajor === status.expectedSqlServerMajor), state: String(status?.sqlServerMajor ?? '–') },
-    { label: `Datenbankformat (erwartet ${status?.expectedDatabaseVersion ?? '–'})`, ok: Boolean(status?.databaseVersion && status.databaseVersion === status.expectedDatabaseVersion), state: String(status?.databaseVersion ?? '–') },
-    { label: 'Mandant (erwartet GUT)', ok: status?.mandant === 'GUT', state: status?.mandant ?? '–' },
-    { label: 'SPG-Schreiben freigegeben', ok: Boolean(status?.writeCompatible), state: status?.writeCompatible ? 'frei' : 'gesperrt' },
-  ];
+  const apply = (template?: Template) => { setTemplateId(template?.id || ''); setSubject(template?.subject || ''); setBody(template?.body || '{{anrede}},\n\n'); };
+  useEffect(() => { load().then((list) => apply(list.find((entry) => entry.id === draft.templateId))).catch(fail); }, [load, draft.templateId]);
+  async function act(work: () => Promise<void>) { setBusy(true); setError(''); try { await work(); } catch (reason) { fail(reason); } finally { setBusy(false); } }
+  const toggle = (id: string) => setChosen((current) => { const next = new Set(current); if (!next.delete(id)) next.add(id); return next; });
+  const chooseDue = () => act(async () => {
+    const { runs } = await request<{ runs: Run[] }>('GET', '/api/runs');
+    const lists = await Promise.all(runs.filter((run) => run.open.count + run.returned.count > 0).map((run) => request<{ items: RunItem[] }>('GET', `/api/runs/${encodeURIComponent(run.id)}`)));
+    const due = lists.flatMap((list) => list.items).filter((item) => ['open', 'returned'].includes(item.status)).map((item) => item.memberId);
+    setChosen(new Set(due)); setMessage(due.length ? '' : 'Es sind keine Beiträge offen.');
+  });
+  const create = () => act(async () => {
+    const result = await request<{ letter: Letter; withoutAddress: { name: string }[] }>('POST', '/api/letters', { templateId: templateId || undefined, subject, body, letterDate, members: [...chosen] });
+    await load(); setReady(result.letter);
+    setMessage(result.withoutAddress.length ? `Ohne vollständige Adresse: ${result.withoutAddress.map((entry) => entry.name).join(', ')}` : '');
+  });
+  const saveTemplate = () => act(async () => {
+    const current = templates.find((entry) => entry.id === templateId);
+    const name = current?.name || window.prompt('Name der neuen Vorlage')?.trim();
+    if (!name) return;
+    const { template } = await request<{ template: Template }>(current ? 'PUT' : 'POST', current ? `/api/letter-templates/${encodeURIComponent(current.id)}` : '/api/letter-templates', { name, subject, body });
+    await load(); setTemplateId(template.id); setMessage(`Vorlage „${name}“ gespeichert.`);
+  });
+  const shown = members.filter((member) => (chosen.has(member.id) || !hasLeft(member) || find) && `${member.firstName} ${member.lastName} ${member.memberNumber}`.toLowerCase().includes(find.toLowerCase()))
+    .sort((a, b) => Number(chosen.has(b.id)) - Number(chosen.has(a.id)) || a.lastName.localeCompare(b.lastName, 'de'));
   return <div className="animate-fade-up">
-    <h1 className="text-[24px] font-semibold -tracking-[0.025em]">SPG-Sicherung</h1>
-    <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Originalformat statt CSV-Ersatz — erzeugt über die Windows-Brücke.</p>
-    {(error || message) && <Notice error={error}>{error || message}</Notice>}
-    <div className="mt-5 grid grid-cols-[repeat(auto-fit,minmax(320px,1fr))] gap-4">
-      <section className="rounded-[14px] bg-white p-[18px] shadow-[var(--shadow-card)]">
-        <h2 className="text-[14.5px] font-semibold">Windows-Brücke</h2>
-        <div className="mt-[13px] flex flex-col gap-2">
-          {lines.map((line) => <div key={line.label} className="flex items-center justify-between gap-3 rounded-[10px] bg-[var(--surface)] px-3 py-2.5 shadow-[0_0_0_1px_var(--line-soft)]">
-            <span className="text-[13px]">{line.label}</span>
-            <span className="whitespace-nowrap rounded-full px-[9px] py-[3px] font-mono text-[11.5px] font-medium" style={{ background: line.ok ? 'var(--ok-bg)' : 'var(--red-soft)', color: line.ok ? 'var(--ok-fg)' : 'var(--red-dark)' }}>{line.state}</span>
-          </div>)}
+    <h1 className="text-[24px] font-semibold -tracking-[0.025em]">Briefe</h1>
+    <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Einzel- und Serienbriefe zum Drucken oder Speichern als PDF.</p>
+    {(message || error) && <Notice error={error}>{error || message}</Notice>}
+    {ready && <Notice>{ready.recipients} {ready.recipients === 1 ? 'Brief ist' : 'Briefe sind'} fertig. <a href={ready.printPath} target="_blank" rel="noreferrer" className="font-semibold underline">Druckansicht öffnen</a></Notice>}
+    <div className="mt-5 grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
+      <section className={cardClass}>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className={labelClass}>Vorlage<select value={templateId} onChange={(event) => apply(templates.find((entry) => entry.id === event.target.value))} className={inputClass}><option value="">Eigener Text</option>{templates.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select></label>
+          <label className={labelClass}>Briefdatum<input type="date" value={letterDate} onChange={(event) => setLetterDate(event.target.value)} className={inputClass} /></label>
         </div>
-        {status?.reason && <div className="mt-4 rounded-[11px] bg-[var(--warn-bg)] px-3.5 py-[13px] shadow-[0_0_0_1px_rgba(138,90,18,.18)]">
-          <p className="text-[13px] font-semibold text-[var(--warn-fg)]">Derzeit nicht bereit</p>
-          <p className="mt-1 text-pretty text-[12.5px] text-[var(--warn-fg)]">{status.reason}</p>
-        </div>}
-        {pending > 0 && !status?.writeCompatible && <div className="mt-4 rounded-[11px] bg-[var(--red-soft)] px-3.5 py-[13px] shadow-[0_0_0_1px_var(--red-ring)]">
-          <p className="text-[13px] font-semibold text-[var(--red-dark)]">Schreibfreigabe ausstehend</p>
-          <p className="mt-1 text-pretty text-[12.5px] text-[var(--red-deep)]">{pending} Webapp-Datensätze wandern erst nach bestandenem Roundtrip-Test ins ZIP. Bis dahin entsteht kein scheinbar passendes Archiv.</p>
-        </div>}
+        <label className={`${labelClass} mt-3`}>Betreff<input value={subject} maxLength={200} onChange={(event) => setSubject(event.target.value)} className={inputClass} /></label>
+        <label className={`${labelClass} mt-3`}>Text<textarea value={body} maxLength={10000} onChange={(event) => setBody(event.target.value)} className="mt-1.5 min-h-[260px] w-full rounded-[9px] bg-[var(--surface)] px-[11px] py-2.5 text-[13.5px] leading-relaxed shadow-[var(--shadow-hair)] outline-none focus-visible:shadow-[0_0_0_3px_rgba(200,16,46,.18)]" /></label>
+        <p className="mt-2 text-pretty text-[12px] text-[var(--muted-ink)]">Platzhalter: {['anrede', 'vorname', 'nachname', 'mitgliedsnummer', 'eintritt', 'austritt', 'jahre', 'alter', 'beitragsart', 'beitrag', 'offen', 'verein', 'jahr', 'datum'].map((name) => `{{${name}}}`).join(' ')}. Adresse und Grußformel kommen automatisch dazu.</p>
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-soft)] pt-4">
+          <button disabled={busy || !subject || !body} onClick={saveTemplate} className={smallButton}>{templateId ? 'Vorlage speichern' : 'Als Vorlage speichern'}</button>
+          <button disabled={busy || !chosen.size || !subject || !body} onClick={create} className={redButton}>{chosen.size === 1 ? '1 Brief erstellen' : `${chosen.size} Briefe erstellen`}</button>
+        </div>
       </section>
-      <aside className="rounded-[14px] bg-white p-[18px] shadow-[var(--shadow-card)]">
-        <p className="text-[11.5px] uppercase tracking-[0.12em] text-[var(--muted-ink)]">Bereit zur Sicherung</p>
-        <p className="mt-3 text-[38px] font-semibold leading-none -tracking-[0.03em] tabular-nums">{pending}</p>
-        <p className="mt-1 text-[12.5px] text-[var(--muted-ink)]">neue oder geänderte Datensätze</p>
-        <button onClick={importMembers} disabled={!status?.compatible || loading} className="mt-[18px] h-[38px] w-full rounded-[10px] bg-[var(--surface)] text-[13.5px] font-medium shadow-[var(--shadow-hair)] transition enabled:hover:bg-[var(--line-softer)] disabled:text-[var(--faint-ink)]">Bestand aus SPG einlesen</button>
-        <button onClick={exportBackup} disabled={!canExport || loading} className="mt-2 h-[38px] w-full rounded-[10px] text-[13.5px] font-medium transition enabled:bg-[var(--red)] enabled:text-white enabled:shadow-[var(--shadow-red)] enabled:hover:bg-[var(--red-dark)] disabled:bg-[var(--canvas)] disabled:text-[var(--faint-ink)] disabled:shadow-[0_0_0_1px_var(--line-dim)]">SPG-ZIP erstellen</button>
-        <button onClick={check} disabled={loading} className="mt-2 h-[38px] w-full rounded-[10px] text-[13px] text-[var(--muted-ink)] transition hover:bg-[var(--surface)]">Verbindung erneut prüfen</button>
-        {!canExport && <p className="mt-[11px] text-pretty text-[11.5px] text-[var(--muted-ink)]">Gesperrt, bis <span className="font-mono">EnableWrites</span> in der Brücke aktiv ist.</p>}
-      </aside>
+      <div className="flex flex-col gap-4">
+        <section className={cardClass}>
+          <h2 className="text-[14.5px] font-semibold">Empfänger ({chosen.size})</h2>
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            <button className={smallButton} onClick={() => setChosen(new Set(members.filter((member) => !hasLeft(member)).map((member) => member.id)))}>Alle Aktiven</button>
+            <button className={smallButton} disabled={busy} onClick={chooseDue}>Offene Beiträge</button>
+            <button className={smallButton} onClick={() => setChosen(new Set())}>Keine</button>
+          </div>
+          <input aria-label="Empfänger suchen" placeholder="Name oder Nummer" value={find} onChange={(event) => setFind(event.target.value)} className={`${inputClass} mt-3`} />
+          <div className="mt-2 max-h-[300px] overflow-y-auto">
+            {shown.map((member) => <label key={member.id} className="flex cursor-pointer items-center gap-2.5 border-t border-[var(--line-softer)] py-2 text-[13px] first:border-t-0"><input type="checkbox" checked={chosen.has(member.id)} onChange={() => toggle(member.id)} className="size-4 accent-[var(--red)]" /><span className="min-w-0 flex-1 truncate">{member.lastName}, {member.firstName}</span>{hasLeft(member) && <span className="text-[11.5px] text-[var(--muted-ink)]">ausgetreten</span>}</label>)}
+            {!shown.length && <p className="py-6 text-center text-[13px] text-[var(--muted-ink)]">Keine Treffer.</p>}
+          </div>
+        </section>
+        {letters.length > 0 && <section className={cardClass}>
+          <h2 className="text-[14.5px] font-semibold">Zuletzt erstellt</h2>
+          {letters.slice(0, 10).map((entry) => <a key={entry.id} href={entry.printPath} target="_blank" rel="noreferrer" className="mt-2 flex justify-between gap-3 rounded-[9px] bg-[var(--surface)] px-3 py-2 text-[13px] shadow-[0_0_0_1px_var(--line-soft)] hover:underline"><span className="truncate">{entry.title}</span><span className="whitespace-nowrap text-[12px] text-[var(--muted-ink)]">{entry.recipients} · {dateDe(entry.letterDate)}</span></a>)}
+        </section>}
+      </div>
     </div>
   </div>;
+}
+
+function ReportsView({ onLetters, onChanged }: { onLetters: (draft: LetterDraft) => void; onChanged: () => Promise<void> }) {
+  const now = new Date();
+  // Im Dezember wird meist schon das nächste Jahr geplant.
+  const [year, setYear] = useState(now.getFullYear() + (now.getMonth() === 11 ? 1 : 0)); const [day, setDay] = useState(now.toLocaleDateString('sv-SE'));
+  const [stats, setStats] = useState<Statistics | null>(null); const [list, setList] = useState<Anniversaries | null>(null);
+  const [busy, setBusy] = useState(false); const [error, setError] = useState('');
+  const fail = (reason: unknown) => setError(reason instanceof Error ? reason.message : 'Das hat nicht geklappt.');
+  const loadList = useCallback(async () => { setList(await request<Anniversaries>('GET', `/api/anniversaries?year=${year}`)); }, [year]);
+  useEffect(() => { loadList().catch(fail); }, [loadList]);
+  useEffect(() => { if (day) request<Statistics>('GET', `/api/statistics?date=${day}`).then(setStats).catch(fail); }, [day]);
+  async function honor(entry: Anniversaries['membership'][number]) {
+    setBusy(true); setError('');
+    try { await request('POST', `/api/members/${encodeURIComponent(entry.id)}/honors`, { years: entry.years, year }); await Promise.all([loadList(), onChanged()]); } catch (reason) { fail(reason); } finally { setBusy(false); }
+  }
+  const age = (group: Statistics['ageGroups'][number]) => group.from === null ? 'Ohne Geburtsdatum' : group.to === null ? `ab ${group.from}` : `${group.from} bis ${group.to}`;
+  const genderRows = (rows: (Gender & { label: string })[], head: string) => <ReportTable head={[head, 'Männlich', 'Weiblich', 'Divers', 'Offen', 'Gesamt']} rows={rows.map((row) => [row.label, row.m, row.w, row.d, row.unknown, row.total])} />;
+  return <div className="animate-fade-up">
+    <h1 className="text-[24px] font-semibold -tracking-[0.025em]">Auswertungen</h1>
+    <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Jubiläen, runde Geburtstage und Mitgliederstatistik.</p>
+    {error && <Notice error={error}>{error}</Notice>}
+    <div className="mt-5 flex items-center gap-2"><h2 className="mr-auto text-[17px] font-semibold">Jubiläen {year}</h2><button aria-label="Voriges Jahr" className={smallButton} onClick={() => setYear(year - 1)}>{year - 1}</button><button aria-label="Nächstes Jahr" className={smallButton} onClick={() => setYear(year + 1)}>{year + 1}</button></div>
+    {list && <div className="mt-3 grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-2">
+      <section className={cardClass}>
+        <div className="flex items-center justify-between gap-3"><h3 className="text-[14.5px] font-semibold">Mitgliedschaft ({list.membership.length})</h3><button className={smallButton} disabled={!list.membership.length} onClick={() => onLetters({ templateId: 'anniversary', members: list.membership.map((entry) => entry.id), letterDate: letterDay(year) })}>Briefe</button></div>
+        <div className="-mx-1 mt-3 max-h-[420px] overflow-y-auto px-1">{list.membership.map((entry) => <div key={entry.id} className="flex items-center gap-3 border-t border-[var(--line-softer)] py-2 first:border-t-0">
+          <span className="w-7 text-[15px] font-semibold tabular-nums text-[var(--red)]">{entry.years}</span><span className="min-w-0 flex-1"><span className="block truncate text-[13.5px]">{entry.name}</span><span className="text-[12px] text-[var(--muted-ink)]">{dateDe(entry.date)}</span></span>
+          {entry.honored ? <span className="text-[12.5px] text-[var(--ok-fg)]">Geehrt</span> : <button disabled={busy} className={smallButton} onClick={() => honor(entry)}>Als geehrt eintragen</button>}
+        </div>)}{!list.membership.length && <p className="py-6 text-center text-[13px] text-[var(--muted-ink)]">Keine Jubiläen in {year}.</p>}</div>
+      </section>
+      <section className={cardClass}>
+        <div className="flex items-center justify-between gap-3"><h3 className="text-[14.5px] font-semibold">Runde Geburtstage ({list.birthdays.length})</h3><button className={smallButton} disabled={!list.birthdays.length} onClick={() => onLetters({ templateId: 'birthday', members: list.birthdays.map((entry) => entry.id), letterDate: letterDay(year) })}>Briefe</button></div>
+        <div className="-mx-1 mt-3 max-h-[420px] overflow-y-auto px-1">{list.birthdays.map((entry) => <div key={entry.id} className="flex items-center gap-3 border-t border-[var(--line-softer)] py-2 first:border-t-0"><span className="w-7 text-[15px] font-semibold tabular-nums text-[var(--red)]">{entry.age}</span><span className="min-w-0 flex-1 truncate text-[13.5px]">{entry.name}</span><span className="text-[12px] text-[var(--muted-ink)]">{dateDe(entry.date)}</span></div>)}{!list.birthdays.length && <p className="py-6 text-center text-[13px] text-[var(--muted-ink)]">Keine runden Geburtstage in {year}.</p>}</div>
+      </section>
+    </div>}
+    <div className="mt-7 flex flex-wrap items-end gap-3"><h2 className="mr-auto text-[17px] font-semibold">Statistik</h2><label className={labelClass}>Stichtag<input type="date" value={day} onChange={(event) => setDay(event.target.value)} className={inputClass} /></label></div>
+    {stats && <>
+      <p className="mt-2 text-[13.5px]">{stats.members.total} Mitglieder{stats.averageAge !== null && `, Durchschnittsalter ${String(stats.averageAge).replace('.', ',')} Jahre`}</p>
+      <div className="mt-3 grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-2">
+        <section className={cardClass}><h3 className="mb-3 text-[14.5px] font-semibold">Alter nach Jahrgang</h3>{genderRows([...stats.ageGroups.filter((group) => group.from !== null || group.total).map((group) => ({ ...group, label: age(group) })), { ...stats.members, label: 'Gesamt' }], 'Alter')}</section>
+        <section className={cardClass}><h3 className="mb-3 text-[14.5px] font-semibold">Entwicklung</h3><ReportTable head={['Jahr', 'Eintritte', 'Austritte', 'Mitglieder']} rows={[...stats.development].reverse().map((row) => [String(row.year), row.joined, row.left, row.members])} /></section>
+        <section className={`${cardClass} lg:col-span-2`}><h3 className="mb-3 text-[14.5px] font-semibold">Beitragsarten heute</h3>{genderRows(stats.contributionTypes.map((row) => ({ ...row, label: row.name || 'Ohne' })), 'Beitragsart')}</section>
+      </div>
+    </>}
+  </div>;
+}
+function letterDay(year: number) { const now = new Date(); return year === now.getFullYear() ? now.toLocaleDateString('sv-SE') : `${year}-01-02`; }
+function ReportTable({ head, rows }: { head: string[]; rows: (string | number)[][] }) {
+  return <div className="overflow-x-auto"><table className="w-full text-[13px]"><thead><tr>{head.map((text, index) => <th key={text} className={`pb-2 text-[11.5px] font-medium text-[var(--muted-ink)] ${index ? 'pl-3 text-right' : 'text-left'}`}>{text}</th>)}</tr></thead>
+    <tbody>{rows.map((row) => <tr key={row[0]} className="border-t border-[var(--line-softer)]">{row.map((value, index) => <td key={head[index]} className={`py-1.5 ${index ? 'pl-3 text-right tabular-nums' : 'whitespace-nowrap'}`}>{value}</td>)}</tr>)}</tbody></table></div>;
 }
 
 function SettingsView({ settings, onSaved }: { settings: Settings; onSaved: () => Promise<void> }) {
@@ -751,7 +815,7 @@ function SettingsView({ settings, onSaved }: { settings: Settings; onSaved: () =
   }
   return <div className="max-w-[760px] animate-fade-up">
     <h1 className="text-[24px] font-semibold -tracking-[0.025em]">Einstellungen</h1>
-    <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Vereins- und Bankdaten für SEPA-Läufe und Rechnungen.</p>
+    <p className="mt-[5px] text-[13.5px] text-[var(--muted-ink)]">Vereins- und Bankdaten für Beitragsläufe und Briefe.</p>
     {(message || error) && <Notice error={error}>{error || message}</Notice>}
     <form onSubmit={save} className="mt-5 rounded-[14px] bg-white p-5 shadow-[var(--shadow-card)]">
       <div className="grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-x-[18px] gap-y-3.5">
@@ -760,6 +824,8 @@ function SettingsView({ settings, onSaved }: { settings: Settings; onSaved: () =
         <Field label="Nachrichtenkürzel" name="sepaMessagePrefix" defaultValue={settings.sepaMessagePrefix || 'GUT-WEB'} />
         <Field label="Vereins-IBAN" name="iban" defaultValue={settings.iban} wide />
         <Field label="BIC" name="bic" defaultValue={settings.bic} />
+        <Field label="Absenderadresse für Briefe" name="senderAddress" defaultValue={settings.senderAddress} placeholder="Straße 1, 12345 Ort" wide />
+        <Area label="Grußformel für Briefe" name="letterSignature" defaultValue={settings.letterSignature} placeholder="Mit sportlichen Grüßen" />
       </div>
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-soft)] pt-[15px]">
         <p className="text-[11.5px] text-[var(--muted-ink)]">Geheimnisse bleiben in der Docker-Umgebung.</p>

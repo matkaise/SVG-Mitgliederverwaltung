@@ -22,6 +22,8 @@ Agent → Cloudflare Access (nur berechtigte Person) → Cloudflare-MCP-Portal
 | Mitglieder | `create_member`, `update_member`, `update_members`, `end_membership`, `resume_membership`, `delete_member`, `restore_member`, `purge_member` |
 | Beiträge, Verein | `save_contribution_type`, `delete_contribution_type`, `update_club_settings` |
 | Beitragsläufe | `create_contribution_run`, `set_payment_status` |
+| Auswertungen | `get_statistics`, `get_anniversaries`, `record_honor` |
+| Briefe | `list_letter_templates`, `save_letter_template`, `delete_letter_template`, `list_letters`, `create_letters`, `delete_letters` |
 | Rückgängig | `undo_change` |
 
 ## Regeln
@@ -35,5 +37,8 @@ Agent → Cloudflare Access (nur berechtigte Person) → Cloudflare-MCP-Portal
 - Neue Werkzeuge müssen auch in die Freigabeliste des Sammelportals.
 - `create_contribution_run` zeigt zuerst eine Vorschau und legt den Lauf erst mit
   Bestätigungscode an. Die Datenbank lässt je Mitglied und Beitragsjahr nur einen Beitrag zu.
+- Neue Mitglieder bekommen ihre Mitgliedsnummer als Mandatsreferenz. Bestehende Referenzen gehören
+  zum unterschriebenen Mandat und bleiben.
+- `create_letters` verschickt nichts. Gedruckt wird in der Weboberfläche.
 - Die SEPA-Datei gibt es nur in der Weboberfläche. Nach dem ersten Abruf lässt sich der Lauf
   erst rückgängig machen, wenn auch dieser Protokolleintrag zurückgenommen wurde.
