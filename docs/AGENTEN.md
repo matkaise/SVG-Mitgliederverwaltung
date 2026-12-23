@@ -37,7 +37,8 @@ Agent → Cloudflare Access (nur berechtigte Person) → Cloudflare-MCP-Portal
 - Neue Werkzeuge müssen auch in die Freigabeliste des Sammelportals.
 - `create_contribution_run` zeigt zuerst eine Vorschau und legt den Lauf erst mit
   Bestätigungscode an. Die Datenbank lässt je Mitglied und Beitragsjahr nur einen Beitrag zu.
-- Neue Mitglieder bekommen ihre Mitgliedsnummer als Mandatsreferenz. Bestehende Referenzen gehören
+- Neue Mitglieder bekommen ihre Mitgliedsnummer ohne führende Nullen als Mandatsreferenz. Wird eine
+  schon eingezogene Referenz geändert, meldet die nächste SEPA-Datei das der Bank. Bestehende Referenzen gehören
   zum unterschriebenen Mandat und bleiben.
 - `create_letters` verschickt nichts. Gedruckt wird in der Weboberfläche.
 - Die SEPA-Datei gibt es nur in der Weboberfläche. Nach dem ersten Abruf lässt sich der Lauf

@@ -115,6 +115,8 @@ const migrations = [
     ('birthday', 'Geburtstag', 'Herzlichen Glückwunsch zum {{alter}}. Geburtstag', '{{anrede}},' || char(10) || char(10) || 'der {{verein}} gratuliert herzlich zum {{alter}}. Geburtstag und wünscht alles Gute, vor allem Gesundheit.', datetime('now')),
     ('reminder', 'Beitragserinnerung', 'Offener Mitgliedsbeitrag', '{{anrede}},' || char(10) || char(10) || 'für die Mitgliedsnummer {{mitgliedsnummer}} ist noch ein Beitrag von {{offen}} offen. Bitte überweisen Sie den Betrag innerhalb von 14 Tagen oder melden Sie sich bei uns.' || char(10) || char(10) || 'Falls sich die Zahlung mit diesem Schreiben überschnitten hat, betrachten Sie es bitte als gegenstandslos.', datetime('now')),
     ('farewell', 'Austrittsbestätigung', 'Bestätigung des Austritts', '{{anrede}},' || char(10) || char(10) || 'wir bestätigen den Austritt aus dem {{verein}} zum {{austritt}} (Mitgliedsnummer {{mitgliedsnummer}}).' || char(10) || char(10) || 'Vielen Dank für die gemeinsame Zeit.', datetime('now'));`,
+  `ALTER TABLE members ADD COLUMN previous_mandate_reference TEXT;
+  ALTER TABLE run_items ADD COLUMN original_mandate_reference TEXT;`,
 ];
 
 export function openDatabase(dataDir) {

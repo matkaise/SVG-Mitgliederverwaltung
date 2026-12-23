@@ -11,7 +11,7 @@ const object = (properties, required = []) => ({ type: 'object', properties, req
 
 const memberRef = string('Mitgliedsnummer oder interne id');
 const hints = {
-  birthDate: 'JJJJ-MM-TT', entryDate: 'JJJJ-MM-TT', exitDate: 'JJJJ-MM-TT, null = kein Austritt', departmentEntryDate: 'JJJJ-MM-TT', mandateSignedAt: 'JJJJ-MM-TT', mandateReference: 'Wird bei neuen Mitgliedern automatisch die Mitgliedsnummer. Bestehende nie ohne neues Mandat ändern', privacyConsentAt: 'JJJJ-MM-TT',
+  birthDate: 'JJJJ-MM-TT', entryDate: 'JJJJ-MM-TT', exitDate: 'JJJJ-MM-TT, null = kein Austritt', departmentEntryDate: 'JJJJ-MM-TT', mandateSignedAt: 'JJJJ-MM-TT', mandateReference: 'Wird bei neuen Mitgliedern automatisch die Mitgliedsnummer ohne führende Nullen. Bestehende nie ohne neues Mandat ändern', privacyConsentAt: 'JJJJ-MM-TT',
   contributionType: 'Name der Beitragsart laut list_contribution_types', paymentMethod: 's = SEPA, r = Rechnung, b = Bar, l = Lastschrift (Altbestand)',
   paymentFrequency: 'm = monatlich, v = vierteljährlich, h = halbjährlich, j = jährlich, s = Sonderzahlweise', sepaSequence: 'FRST, RCUR, OOFF oder FNAL', street: 'Straße mit Hausnummer', gender: 'm, w oder d',
 };
