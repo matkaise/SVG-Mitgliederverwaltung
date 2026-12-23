@@ -18,9 +18,10 @@ Agent → Cloudflare Access (nur berechtigte Person) → Cloudflare-MCP-Portal
 
 | Bereich | Werkzeuge |
 |---|---|
-| Lesen | `get_overview`, `search_members`, `get_member`, `list_contribution_types`, `get_club_settings`, `preview_sepa`, `list_changes`, `get_change` |
+| Lesen | `get_overview`, `search_members`, `get_member`, `list_contribution_types`, `get_club_settings`, `list_contribution_runs`, `get_contribution_run`, `list_changes`, `get_change` |
 | Mitglieder | `create_member`, `update_member`, `update_members`, `end_membership`, `resume_membership`, `delete_member`, `restore_member`, `purge_member` |
 | Beiträge, Verein | `save_contribution_type`, `delete_contribution_type`, `update_club_settings` |
+| Beitragsläufe | `create_contribution_run`, `set_payment_status` |
 | Rückgängig | `undo_change` |
 
 ## Regeln
@@ -32,5 +33,7 @@ Agent → Cloudflare Access (nur berechtigte Person) → Cloudflare-MCP-Portal
   Bestätigungscode. Es entfernt auch die Protokollinhalte. Ältere Sicherungen bleiben.
 - Suchergebnisse enthalten keine Bankverbindung, `get_member` schon.
 - Neue Werkzeuge müssen auch in die Freigabeliste des Sammelportals.
-- SEPA-Dateien erzeugt vorerst nur die Weboberfläche, weil bereits eingezogene Beiträge noch
-  nicht erfasst werden.
+- `create_contribution_run` zeigt zuerst eine Vorschau und legt den Lauf erst mit
+  Bestätigungscode an. Die Datenbank lässt je Mitglied und Beitragsjahr nur einen Beitrag zu.
+- Die SEPA-Datei gibt es nur in der Weboberfläche. Nach dem ersten Abruf lässt sich der Lauf
+  erst rückgängig machen, wenn auch dieser Protokolleintrag zurückgenommen wurde.

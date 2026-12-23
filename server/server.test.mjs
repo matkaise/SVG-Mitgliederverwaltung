@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -130,7 +131,6 @@ test('Übersicht und Suche', async () => {
   const found = await call('search_members', { issue: 'age_mismatch' });
   assert.equal(found.members[0].memberNumber, '0004'); assert.ok(!('iban' in found.members[0]));
   assert.equal((await call('search_members', { search: 'beispiel alt' })).total, 1);
-  assert.equal((await call('preview_sepa')).ready, false);
 });
 
 test('Austritt, Wiedereintritt, Löschen und endgültiges Löschen', async () => {
@@ -152,13 +152,74 @@ test('Austritt, Wiedereintritt, Löschen und endgültiges Löschen', async () =>
   assert.ok(!log.changes.some((entry) => entry.summary.includes('Zu Alt')));
 });
 
-test('SEPA-Datei und Einstellungen', async () => {
+test('Beitragslauf: Vorschau, kein Doppeleinzug, SEPA-Datei, Zahlungen', async () => {
+  const day = `${new Date().getFullYear() + 1}-02-15`; const year = Number(day.slice(0, 4));
   await call('update_club_settings', { creditorId: 'DE98ZZZ09999999999', iban: 'DE89 3704 0044 0532 0130 00', bic: 'cobadeffxxx' });
-  for (const number of ['0001', '0002', '0005']) await call('update_member', { member: number, changes: { iban: 'DE89370400440532013000', mandateReference: `M${number}`, mandateSignedAt: '2020-01-01' } });
-  assert.deepEqual([(await call('preview_sepa')).ready, (await call('preview_sepa')).totalCents], [true, 14500]);
-  const response = await fetch(`${base}/api/export/sepa`, { method: 'POST', headers: basic, body: JSON.stringify({ collectionDate: '2027-01-15' }) });
-  const xml = await response.text();
-  assert.equal(response.status, 200, xml); assert.match(xml, /<CtrlSum>145\.00<\/CtrlSum>/); assert.match(xml, /COBADEFFXXX/);
+  const blocked = await call('create_contribution_run', { collectionDate: day });
+  assert.equal(blocked.ready, false); assert.equal(blocked.incompleteMembers.length, 3); assert.equal(blocked.confirmation, undefined);
+  await assert.rejects(call('create_contribution_run', { collectionDate: '2020-01-01' }), /Vergangenheit/);
+  for (const number of ['0001', '0002']) await call('update_member', { member: number, changes: { iban: 'DE89370400440532013000', mandateReference: `M${number}`, mandateSignedAt: '2020-01-01' } });
+  await call('update_member', { member: '0005', changes: { paymentMethod: 'b' } });
+  const old = await call('create_contribution_run', { collectionDate: day });
+  assert.deepEqual([old.sepa, old.other.count, old.other.cents], [{ count: 2, cents: 13000 }, 1, 1500]);
+  await call('update_member', { member: '0001', changes: { notes: 'neu' } });
+  await assert.rejects(call('create_contribution_run', { collectionDate: day, confirmation: old.confirmation }), /geändert/);
+  const { confirmation } = await call('create_contribution_run', { collectionDate: day });
+  const { run, changeId } = await call('create_contribution_run', { collectionDate: day, confirmation });
+  assert.deepEqual([run.year, run.paid.count, run.open], [year, 2, { count: 1, cents: 1500 }]);
+  await assert.rejects(call('create_contribution_run', { collectionDate: day, confirmation }), /nicht bereit/);
+  assert.equal((await call('create_contribution_run', { collectionDate: day })).alreadyCharged, 3);
+
+  // Rückgängig vor dem Abruf der Datei geht, danach nicht mehr.
+  const undone = await call('undo_change', { changeId });
+  assert.equal((await call('list_contribution_runs')).runs.length, 0);
+  const redone = await call('undo_change', { changeId: undone.changeId });
+  const file = async () => { const response = await fetch(`${base}/api/runs/${run.id}/sepa`, { method: 'POST', headers: basic, body: '{}' }); assert.equal(response.status, 200); return response.text(); };
+  await call('update_member', { member: '0001', changes: { iban: null } });
+  const xml = await file();
+  assert.match(xml, /<CtrlSum>130\.00<\/CtrlSum>/); assert.match(xml, /COBADEFFXXX/); assert.equal((xml.match(/<DrctDbtTxInf>/g)).length, 2);
+  assert.equal(await file(), xml);
+  await assert.rejects(call('undo_change', { changeId: redone.changeId }), /Konflikt/);
+
+  // Wer später eintritt, kommt in einen zweiten Lauf. Die anderen nicht.
+  await call('create_member', { firstName: 'Spät', lastName: 'Eintritt', entryDate: '2026-02-01', contributionType: 'Inaktive/fördernde Mitglieder', paymentMethod: 'b' });
+  const second = await call('create_contribution_run', { collectionDate: day });
+  assert.deepEqual([second.sepa.count, second.other.members.map((member) => member.memberNumber), second.alreadyCharged], [0, ['0006'], 3]);
+
+  await call('set_payment_status', { runId: run.id, members: ['0005'], status: 'paid', paidAt: '2026-03-01' });
+  await call('set_payment_status', { runId: run.id, members: ['0002'], status: 'returned' });
+  await assert.rejects(call('set_payment_status', { runId: run.id, members: ['0005'], status: 'returned' }), /nicht per Lastschrift/);
+  const open = await call('get_contribution_run', { runId: run.id, status: 'returned' });
+  assert.deepEqual(open.items.map((item) => item.memberNumber), ['0002']); assert.ok(!JSON.stringify(open).includes('DE89'));
+  assert.equal((await call('get_member', { member: '0005' })).member.payments[0].paidAt, '2026-03-01');
+  assert.deepEqual((await call('get_overview')).openPayments, { count: 1, cents: 5000 });
+
+  // Endgültiges Löschen entfernt Namen und Bankdaten, der Betrag bleibt als Beleg.
+  await call('delete_member', { member: '0002' });
+  const purge = await call('purge_member', { member: '0002' }); await call('purge_member', { member: '0002', confirmation: purge.confirmation });
+  assert.ok((await call('get_contribution_run', { runId: run.id })).items.some((item) => item.name === 'Gelöschtes Mitglied' && item.amountCents === 5000));
+  assert.ok(!(await call('list_changes', { limit: 200 })).changes.some((entry) => entry.summary.includes('Sonder Beitrag')));
+});
+
+test('SPG-Übernahme: Mitglieder und Beitragsläufe, mehrfach ohne Doppelte', async () => {
+  const input = JSON.stringify({
+    members: [{ memberNumber: '0100', firstName: 'Aus', lastName: 'SPG', entryDate: '2020-01-01', contributionType: 'Inaktive/fördernde Mitglieder', annualFeeCents: 1500, paymentMethod: 'b' }],
+    settings: { clubName: 'Testverein' },
+    runs: [{ id: 7, date: '2025-10-26', items: [{ memberNumber: '0100', name: 'Aus SPG', amountCents: 1500, paymentMethod: 'b', status: 'paid' }, { memberNumber: '0999', name: 'Nicht mehr da', amountCents: 1500, paymentMethod: 's', status: 'paid', paidAt: '2025-10-26' }] }],
+  });
+  for (let i = 0; i < 2; i += 1) { const run = spawnSync(process.execPath, ['--no-warnings', 'server/import-spg.mjs'], { env, input, encoding: 'utf8' }); assert.equal(run.status, 0, run.stderr); }
+  const { runs } = await call('list_contribution_runs'); const imported = runs.find((entry) => entry.source === 'spg');
+  assert.deepEqual([runs.length, imported.year, imported.total, imported.sepaFileAvailable], [2, 2025, { count: 2, cents: 3000 }, false]);
+  assert.equal((await call('get_member', { member: '0100' })).member.payments.length, 1);
+});
+
+test('Heimnetz: fremde Seiten und öffentliche Domains werden abgewiesen', async () => {
+  const status = (headers, method = 'GET') => new Promise((done, fail) => { httpRequest(`${base}/api/contribution-types`, { method, headers: { ...basic, ...headers } }, (response) => { response.resume(); done(response.statusCode); }).on('error', fail).end(); });
+  assert.equal(await status({ Host: 'boese.example' }), 403);
+  for (const host of ['192.168.1.196:8180', 'nas:8180', 'nas.fritz.box']) assert.equal(await status({ Host: host }), 200);
+  assert.equal(await status({ Origin: 'http://boese.example' }, 'POST'), 403);
+  assert.equal(await status({ Origin: 'null' }, 'POST'), 403);
+  assert.notEqual(await status({ Origin: 'http://127.0.0.1:3999' }, 'POST'), 403);
 });
 
 test('Sicherung ist vollständig und lesbar', () => {
@@ -166,5 +227,5 @@ test('Sicherung ist vollständig und lesbar', () => {
   assert.equal(run.status, 0, run.stderr);
   const [file] = readdirSync(join(dataDir, 'backups'));
   const copy = new DatabaseSync(join(dataDir, 'backups', file), { readOnly: true });
-  assert.equal(copy.prepare('SELECT count(*) AS n FROM members').get().n, 4); copy.close();
+  assert.equal(copy.prepare('SELECT count(*) AS n FROM members').get().n, 5); copy.close();
 });
